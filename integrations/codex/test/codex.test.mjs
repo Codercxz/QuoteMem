@@ -65,7 +65,8 @@ function setup(server, env = {}) {
   const base = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, CODEX_HOME: codexHome, QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: 'quei', QUOTEMEM_IDLE_FLUSH_MS: '0', ...env };
   const stateDir = path.join(codexHome, 'quotemem');
   // One hook call as Codex makes it: stdin JSON, its own process group,
-  // SIGKILL to the group once the hook exits (ProcessTreeGuard).
+  // SIGKILL to the group once the hook exits (ProcessTreeGuard). Windows has
+  // no process groups: there what the hook started in its own job ends with it.
   const run = (argv, stdin) => new Promise((resolve, reject) => {
     const started = Date.now();
     const child = spawn(process.execPath, [HOOK, ...argv], { env: base, cwd: WORK, stdio: ['pipe', 'pipe', 'pipe'], detached: true });

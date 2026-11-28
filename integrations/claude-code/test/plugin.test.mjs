@@ -69,7 +69,7 @@ function install(server, { options = {}, env = {} } = {}) {
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     child.on('error', reject);
-    child.on('exit', (code) => resolve({ code, out, err, ms: Date.now() - started }));
+    child.on('exit', (code) => resolve({ code, out, err, ms: Date.now() - started, end: Date.now() }));
     child.stdin.end(raw ?? JSON.stringify({ hook_event_name: event, ...input }));
   });
   const common = (session, extra = {}) => ({
@@ -109,7 +109,7 @@ const context = (result) => {
 };
 
 test('capture: one /memory/add per 3 user turns, sent in the background, hooks print nothing', async () => {
-  const server = await serve({ '/memory/add': () => ({ delay: 300, ...ADDED() }) });
+  const server = await serve({ '/memory/add': () => ({ delay: 1500, ...ADDED() }) });
   const cc = install(server);
   const startResult = await cc.start('sess-a');
   assert.deepEqual([startResult.code, startResult.out, startResult.err], [0, '', '']);
@@ -120,10 +120,12 @@ test('capture: one /memory/add per 3 user turns, sent in the background, hooks p
   for (const r of results) {
     for (const x of [r.prompt, r.stop]) assert.deepEqual([x.code, x.out, x.err], [0, '', '']);
   }
-  // The /memory/add takes 300 ms; the third Stop hook did not wait for it.
-  assert.ok(results[2].stop.ms < 1500, `Stop hook took ${results[2].stop.ms} ms`);
+  // The /memory/add takes 1.5 s; the third Stop hook did not wait for it.
+  // It returned before the service answered (on Windows it waits for
+  // PowerShell's start of the sender, which a cold or busy machine slows).
   await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the batch');
   const add = server.of('/memory/add')[0];
+  assert.ok(results[2].stop.end < add.at + 1500, `Stop hook took ${results[2].stop.ms} ms and ended ${results[2].stop.end - add.at} ms after the batch arrived`);
   assert.equal(add.headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(add.body.user_id, 'quei');
   assert.equal(add.body.session_id, 'claude-code:sess-a');

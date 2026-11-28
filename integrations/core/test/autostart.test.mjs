@@ -741,8 +741,13 @@ test('after an upgrade, an older service the plugins started is replaced once; i
   assert.ok(toOld.length >= 1 && toOld.every((r) => ['/agent/listener', '/health'].includes(r.url) && !r.auth && r.body === 0), JSON.stringify(toOld));
   const recorded = starts(box);
   assert.deepEqual(recorded.at(-1).args, ['--from', `quotemem==${auto.SERVICE_RELEASE}`, 'quotemem', 'serve', '--port', String(port)]);
-  const lock = JSON.parse(fs.readFileSync(path.join(box.home, '.quotemem', 'service.lock'), 'utf8'));
-  assert.equal(lock.release, auto.SERVICE_RELEASE);
+  // The starter records the release in service.lock once its start has
+  // returned (on Windows once PowerShell has exited): the new service may
+  // answer a moment before that.
+  const lockFile = path.join(box.home, '.quotemem', 'service.lock');
+  const lockRelease = () => { try { return JSON.parse(fs.readFileSync(lockFile, 'utf8')).release; } catch { return undefined; } };
+  await waitFor(() => lockRelease() !== undefined, LAUNCH_MS, 'the starter to record the release in service.lock');
+  assert.equal(lockRelease(), auto.SERVICE_RELEASE);
   // One replacement per recorded instance.
   assert.equal(recorded.length, 2, JSON.stringify(recorded));
   await auto.stopService({ HOME: box.home, USERPROFILE: box.home });

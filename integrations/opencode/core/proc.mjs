@@ -26,8 +26,13 @@ import path from 'node:path';
 // no zone check to start a program, and the program's words come from the
 // environment, so no quoting can change what runs. Only PowerShell itself
 // holds the inherited handles, and this process waits for it (0.2 to
-// 0.5 s): PowerShell does not run without a console, so it cannot be
-// detached, and Node's job would stop it when a hook exits.
+// 0.5 s). PowerShell does not run without a console, so Node cannot start
+// it detached, and Node's job stops what Node starts when this process
+// exits. So a hook's start (spawnDetachedAsync) has a hidden cmd start
+// PowerShell: cmd is in Node's job, PowerShell is not (Node's job lets the
+// processes of its processes leave it), and it shares cmd's console. A
+// PowerShell still at work when a hook's time ends (a cold or busy machine
+// can take seconds) then finishes the start on its own.
 //
 // The script is safe in ConstrainedLanguage mode, which PowerShell enters
 // by itself under AppLocker or WDAC script rules: cmdlets, hashtables and
@@ -46,38 +51,55 @@ const LAUNCH_VAR = 'QUOTEMEM_LAUNCH';
 // endpoint rule that stops processes WMI creates (Defender's ASR rule, an
 // EDR) leaves none. Else through the shell: Start-Process. The pid file's
 // second line says which (`wmi` or `shell`).
-// One start only: the cmd WMI starts runs the program only once it has
-// made the `claim` folder, which only one process can make. A cmd slower
-// than 3 s (a loaded machine, a scan) has not made it: PowerShell makes it
-// first, so that cmd starts nothing, stops it and starts through the shell,
-// whose cmd needs no claim. When PowerShell cannot make it, that cmd made it
-// and runs the program: its pid stands. The claim is removed once that cmd
-// is gone, or by this process once a WMI start stands.
+// One start only: whatever starts the program makes the `claim` folder
+// first, which only one process can make. The cmd WMI starts runs the
+// program only once it has made it. A cmd slower than 3 s (a loaded
+// machine, a scan) has not made it: PowerShell makes it first, so that cmd
+// starts nothing, stops it and starts through the shell. When PowerShell
+// cannot make it, that cmd made it and runs the program: its pid stands.
+// PowerShell makes it too before a shell start after WMI refused or
+// failed, and this process before a direct start (finishLaunch): a
+// PowerShell stopped at its time limit, or one that outlived its hook, may
+// still have asked WMI for a cmd. This process removes the claim once a
+// WMI start stands, or once PowerShell says (`free`, the pid file's third
+// line) that no cmd of WMI can still make it.
 // PowerShell starts with Windows PowerShell's own module folders as its
 // module path (powershellEnv) and loads the three modules whose cmdlets the
 // script uses. Then it gives the module path the caller had back (or none,
 // as the caller had none), so the program gets it: every cmdlet after that
 // line is from those modules or built in, so none is looked for along the
-// caller's path.
+// caller's path. A hook's PowerShell first writes its own pid (`SELF`), so
+// that this process can stop it at its time limit.
+const LAUNCH_NAMES = ['CMD', 'ARGS', 'PID', 'MARK', 'CLAIM', 'SELF', 'SLOW', 'LINE', 'MODPATH', 'MODPATHSET'];
 const LAUNCH_SCRIPT = [
   `$c = $env:${LAUNCH_VAR}_CMD`,
   `$a = $env:${LAUNCH_VAR}_ARGS`,
   `$f = $env:${LAUNCH_VAR}_PID`,
   `$m = $env:${LAUNCH_VAR}_MARK`,
   `$k = $env:${LAUNCH_VAR}_CLAIM`,
+  `$q = $env:${LAUNCH_VAR}_SELF`,
+  `$sl = $env:${LAUNCH_VAR}_SLOW`,
   `$mp = $env:${LAUNCH_VAR}_MODPATH`,
   `$ms = $env:${LAUNCH_VAR}_MODPATHSET`,
   'Import-Module -Name Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility, CimCmdlets -ErrorAction SilentlyContinue',
   "if ($ms -eq '1') { $env:PSModulePath = $mp } else { Remove-Item -Path Env:PSModulePath -ErrorAction SilentlyContinue }",
-  `Remove-Item -Path Env:${LAUNCH_VAR}_CMD, Env:${LAUNCH_VAR}_ARGS, Env:${LAUNCH_VAR}_PID, Env:${LAUNCH_VAR}_MARK, Env:${LAUNCH_VAR}_CLAIM, Env:${LAUNCH_VAR}_MODPATH, Env:${LAUNCH_VAR}_MODPATHSET -ErrorAction SilentlyContinue`,
+  `Remove-Item -Path ${LAUNCH_NAMES.map((name) => `Env:${LAUNCH_VAR}_${name}`).join(', ')} -ErrorAction SilentlyContinue`,
+  'if ($q) { Set-Content -LiteralPath $q -Value $PID -Encoding Ascii }',
+  'if ($sl) { Start-Sleep -Milliseconds $sl }',
   '$id = $null',
+  '$own = $false',
+  '$free = $false',
   "$via = 'wmi'",
-  "if ($c) { try { $v = Get-ChildItem Env: | ForEach-Object { $_.Name + '=' + $_.Value }; $s = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0; EnvironmentVariables = [string[]]$v }; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $c; ProcessStartupInformation = $s } -ErrorAction Stop; if ($r.ReturnValue -eq 0) { $id = $r.ProcessId } } catch { $id = $null } }",
+  "if ($c) { try { $v = Get-ChildItem Env: | ForEach-Object { $_.Name + '=' + $_.Value }; $s = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0; EnvironmentVariables = [string[]]$v }; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $c; ProcessStartupInformation = $s } -ErrorAction Stop; if ($r.ReturnValue -eq 0) { $id = $r.ProcessId } else { $free = $true } } catch { $id = $null } } else { $free = $true }",
   '$n = 0',
   'while ($id -and -not (Test-Path -LiteralPath $m) -and $n -lt 60) { Start-Sleep -Milliseconds 50; $n = $n + 1 }',
-  'if ($id -and -not (Test-Path -LiteralPath $m)) { $w = $false; try { New-Item -ItemType Directory -Path $k -ErrorAction Stop | Out-Null; $w = $true } catch { $w = $false }; if ($w) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Wait-Process -Id $id -Timeout 2 -ErrorAction SilentlyContinue; if (-not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $k -ErrorAction SilentlyContinue }; $id = $null } }',
-  "if (-not $id) { $via = 'shell'; $o = @{ FilePath = (Join-Path $env:SystemRoot 'System32\\cmd.exe'); ArgumentList = $a; WindowStyle = 'Hidden'; PassThru = $true }; $p = Start-Process @o; $id = $p.Id }",
-  'Set-Content -LiteralPath $f -Value @($id, $via) -Encoding Ascii',
+  'if ($id -and -not (Test-Path -LiteralPath $m)) { try { New-Item -ItemType Directory -Path $k -ErrorAction Stop | Out-Null; $own = $true } catch { $own = $false }; if ($own) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Wait-Process -Id $id -Timeout 2 -ErrorAction SilentlyContinue; $free = -not (Get-Process -Id $id -ErrorAction SilentlyContinue); $id = $null } }',
+  'if (-not $id -and -not $own) { try { New-Item -ItemType Directory -Path $k -ErrorAction Stop | Out-Null; $own = $true } catch { $own = $false } }',
+  "if ($own) { $via = 'shell'; $o = @{ FilePath = (Join-Path $env:SystemRoot 'System32\\cmd.exe'); ArgumentList = $a; WindowStyle = 'Hidden'; PassThru = $true }; $p = Start-Process @o; $id = $p.Id }",
+  'if ($own -and -not $id -and $free) { Remove-Item -LiteralPath $k -ErrorAction SilentlyContinue }',
+  "$held = 'held'",
+  "if ($free) { $held = 'free' }",
+  'if ($id) { Set-Content -LiteralPath $f -Value @($id, $via, $held) -Encoding Ascii }',
   '$id',
 ].join('; ');
 // Tests: the launcher as AppLocker or WDAC would run it.
@@ -131,7 +153,7 @@ export function powershellEnv(env = process.env) {
 // (letters, digits, spaces, "." "-" "=") titles the hidden console, so the
 // command line says what runs ("quotemem serve": `quotemem stop` and the
 // reused-pid check read it).
-function windowsLaunch(command, args, { env, cwd, logFile, label, started, claim, pidFile, wmi, wmiDecoy, wmiSlow }) {
+function windowsLaunch(command, args, { env, cwd, logFile, label, started, claim, pidFile, self, wmi, wmiDecoy, wmiSlow, psSlowMs }) {
   const words = [command, ...args].map(String);
   const launchEnv = startEnv(env);
   for (const name of Object.keys(launchEnv)) if (name.toUpperCase().startsWith(`${LAUNCH_VAR}_`)) delete launchEnv[name];
@@ -168,10 +190,16 @@ function windowsLaunch(command, args, { env, cwd, logFile, label, started, claim
   launchEnv[`${LAUNCH_VAR}_PID`] = pidFile;
   launchEnv[`${LAUNCH_VAR}_MARK`] = started;
   launchEnv[`${LAUNCH_VAR}_CLAIM`] = claim;
+  // A hook's start: the file PowerShell writes its own pid to.
+  if (self) launchEnv[`${LAUNCH_VAR}_SELF`] = self;
+  // Tests: PowerShell waits this long before it asks WMI (a cold or busy machine).
+  if (psSlowMs > 0) launchEnv[`${LAUNCH_VAR}_SLOW`] = String(Math.round(psSlowMs));
   // The caller's module path, which PowerShell gives back to the program.
+  // No variable is set empty: PowerShell sees an empty one as missing, so
+  // could not remove it, and it would reach a program the shell starts.
   const modulePath = Object.keys(launchEnv).find((name) => name.toUpperCase() === 'PSMODULEPATH');
-  launchEnv[`${LAUNCH_VAR}_MODPATH`] = modulePath ? launchEnv[modulePath] : '';
-  launchEnv[`${LAUNCH_VAR}_MODPATHSET`] = modulePath ? '1' : '0';
+  if (modulePath && launchEnv[modulePath]) launchEnv[`${LAUNCH_VAR}_MODPATH`] = launchEnv[modulePath];
+  launchEnv[`${LAUNCH_VAR}_MODPATHSET`] = modulePath && launchEnv[modulePath] ? '1' : '0';
   return powershellEnv(launchEnv);
 }
 
@@ -210,11 +238,26 @@ function readPid(file) {
   }
 }
 
-function readVia(file) {
+// The pid file's second line (which way it started) and third (`free`: no
+// cmd of WMI can still make the claim).
+function readLine(file, index, fallback) {
   try {
-    return fs.readFileSync(file, 'ascii').split(/\r?\n/)[1]?.trim() || 'shell';
+    return fs.readFileSync(file, 'ascii').split(/\r?\n/)[index]?.trim() || fallback;
   } catch {
-    return 'shell';
+    return fallback;
+  }
+}
+
+const readVia = (file) => readLine(file, 1, 'shell');
+
+// Make the claim folder (see LAUNCH_SCRIPT): false when another process
+// made it, so that one starts the program.
+function takeClaim(claim) {
+  try {
+    fs.mkdirSync(claim);
+    return true;
+  } catch (error) {
+    return error?.code !== 'EEXIST';
   }
 }
 
@@ -282,8 +325,8 @@ function startDirectly(command, args, { env, cwd, logFile, log, mark, reason }) 
  *   constrained?: boolean}} options - `logFile` gets stdout and stderr
  *   (appended); `label` names it on Windows (see windowsLaunch); `log` and
  *   `mark` (a file) record a direct start;
- *   `powershell`, `constrained`, `wmi` (false: the shell only), `wmiDecoy`
- *   and `wmiSlow` are for tests.
+ *   `powershell`, `constrained`, `wmi` (false: the shell only), `wmiDecoy`,
+ *   `wmiSlow` and `psSlowMs` are for tests.
  * @returns {{pid: number|null, on: Function, started?: boolean, direct?: boolean}}
  *   the process's pid (null, with `started`, when it started but PowerShell
  *   stopped before telling it); `direct` when PowerShell could not start it;
@@ -302,18 +345,38 @@ export function spawnDetached(command, args = [], options = {}) {
 }
 
 // The files and the PowerShell command line of one Windows start.
-function prepareLaunch(command, args, { env = process.env, cwd, logFile = null, label = null, powershell = null, constrained = false, wmi = true, wmiDecoy = false, wmiSlow = false }) {
+// `hook`: the start of spawnDetachedAsync, whose PowerShell may outlive this
+// process (it writes its own pid to `self`).
+function prepareLaunch(command, args, { env = process.env, cwd, logFile = null, label = null, powershell = null, constrained = false, wmi = true, wmiDecoy = false, wmiSlow = false, psSlowMs = 0 }, { hook = false } = {}) {
   const nonce = randomBytes(8).toString('hex');
   const started = path.join(os.tmpdir(), `quotemem-launch-${nonce}.started`);
   const claim = path.join(os.tmpdir(), `quotemem-launch-${nonce}.claim`);
   const pidFile = path.join(os.tmpdir(), `quotemem-launch-${nonce}.pid`);
+  const self = hook ? path.join(os.tmpdir(), `quotemem-launch-${nonce}.ps`) : null;
   return {
     started,
     claim,
     pidFile,
-    env: windowsLaunch(command, args, { env, cwd, logFile, label, started, claim, pidFile, wmi, wmiDecoy, wmiSlow }),
+    self,
+    env: windowsLaunch(command, args, { env, cwd, logFile, label, started, claim, pidFile, self, wmi, wmiDecoy, wmiSlow, psSlowMs }),
     shell: powershell ?? powershellPath(env),
     argv: ['-NoProfile', '-NonInteractive', '-Command', (constrained ? CONSTRAINED : '') + LAUNCH_SCRIPT],
+  };
+}
+
+// The hidden cmd that starts a hook's PowerShell (see the top of this file).
+// cmd reads PowerShell's command line from a variable it expands after it
+// has looked for "&", "|" and "<" (`/v:on`, `!name!`), so none in the
+// script is cmd's. The script holds no double quote.
+function cmdLaunch(launch, env) {
+  const cmdExe = path.join(windowsVar(env, 'SystemRoot') || 'C:\\Windows', 'System32', 'cmd.exe');
+  const script = launch.argv.at(-1);
+  if (/["!^%]/.test(script)) throw Object.assign(new Error('a launcher script that cmd cannot pass'), { code: 'EINVAL' });
+  const line = `"${launch.shell}" ${launch.argv.slice(0, -1).join(' ')} "${script}"`;
+  return {
+    file: cmdExe,
+    argv: ['/d', '/v:on', '/s', '/c', `"!${LAUNCH_VAR}_LINE!"`],
+    options: { env: { ...launch.env, [`${LAUNCH_VAR}_LINE`]: line }, argv0: `"${cmdExe}"`, windowsHide: true, windowsVerbatimArguments: true, stdio: 'ignore' },
   };
 }
 
@@ -327,16 +390,20 @@ function finishLaunch(launch, command, args, { env = process.env, cwd, logFile =
       // Which way it started: `wmi`, or `shell` when WMI refused or its process did not start.
       const via = readVia(launch.pidFile);
       log?.debug?.(`started a background process through ${via}, pid ${pid}`);
-      // The cmd WMI started made the claim and runs the program: no other
-      // cmd of this start waits for it any more.
-      if (via === 'wmi') removeLaunchFile(launch.claim);
+      // The cmd WMI started made the claim and runs the program, or no cmd
+      // of WMI can still make it: no other start of it waits for it.
+      if (via === 'wmi' || readLine(launch.pidFile, 2, 'held') === 'free') removeLaunchFile(launch.claim);
       return { pid, via, on: () => {} };
     }
     if (fs.existsSync(launch.started)) return { pid: null, started: true, on: () => {} };
+    // Another start holds the claim (a PowerShell stopped at its time limit
+    // that asked WMI, or one that still runs): that one runs the program.
+    if (!takeClaim(launch.claim)) return { pid: null, started: true, on: () => {} };
     return startDirectly(command, args, { env, cwd, logFile, log, mark, reason });
   } finally {
     removeLaunchFile(launch.pidFile);
     removeLaunchFile(launch.started);
+    if (launch.self) removeLaunchFile(launch.self);
   }
 }
 
@@ -345,8 +412,10 @@ const pending = new Set();
 /**
  * spawnDetached that does not hold this process up: on Windows PowerShell
  * runs while this process goes on (a hook prints its answer meanwhile).
- * PowerShell runs in Node's own job, so this process must not exit before
- * it is done: settleLaunches waits for every start still running.
+ * settleLaunches waits for every start still running, so that PowerShell
+ * holds the inherited handles only while this process lives. A hook whose
+ * time ends first exits anyway: its PowerShell, started by a cmd in Node's
+ * job but not in it, finishes the start on its own.
  * QUOTEMEM_TEST_LAUNCH_DELAY_MS (tests) makes every start that much later.
  * @returns {Promise<{pid: number|null, on: Function, via?: string, started?: boolean, direct?: boolean}>}
  */
@@ -355,14 +424,21 @@ export function spawnDetachedAsync(command, args = [], options = {}) {
     const delay = Number((options.env ?? process.env).QUOTEMEM_TEST_LAUNCH_DELAY_MS ?? process.env.QUOTEMEM_TEST_LAUNCH_DELAY_MS) || 0;
     if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     if ((options.platform ?? process.platform) !== 'win32') return spawnDetached(command, args, options);
-    const launch = prepareLaunch(command, args, options);
-    const outcome = await new Promise((resolve) => {
-      const child = spawn(launch.shell, launch.argv, { env: launch.env, windowsHide: true, stdio: 'ignore' });
-      const timer = setTimeout(() => child.kill(), LAUNCH_TIMEOUT_MS);
+    const launch = prepareLaunch(command, args, options, { hook: true });
+    const outcome = !fs.existsSync(launch.shell) ? { ran: false, why: 'ENOENT' } : await new Promise((resolve) => {
+      const run = cmdLaunch(launch, options.env ?? process.env);
+      const child = spawn(run.file, run.argv, run.options);
+      // At its time limit PowerShell is stopped (its own pid), and its cmd.
+      const timer = setTimeout(() => {
+        const self = readPid(launch.self);
+        if (self !== null) { try { process.kill(self); } catch { /* gone */ } }
+        child.kill();
+      }, LAUNCH_TIMEOUT_MS);
       child.on('error', (error) => { clearTimeout(timer); resolve({ ran: false, why: error?.code ?? 'it could not run' }); });
       child.on('exit', (status) => { clearTimeout(timer); resolve({ ran: true, why: `it exited ${status}` }); });
     });
-    const end = Date.now() + (outcome.ran ? LAUNCH_SETTLE_MS : 0);
+    // A PowerShell that never wrote its pid never asked for a start.
+    const end = Date.now() + (outcome.ran && fs.existsSync(launch.self) ? LAUNCH_SETTLE_MS : 0);
     while (readPid(launch.pidFile) === null && !fs.existsSync(launch.started) && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 25));
     return finishLaunch(launch, command, args, options, outcome.why);
   })();

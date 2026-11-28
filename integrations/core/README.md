@@ -893,13 +893,18 @@ least), a session after a week.
   (Defender's ASR rule, an EDR) leaves none, and the shell starts it
   instead; the debug log, and the service's lock (`via`), say which. The
   WMI cmd starts the program only once it has made a `claim` folder, which
-  one process alone can make. When it is slower than 3 s, PowerShell makes
-  that folder first, so the WMI cmd starts nothing, and stops it before
-  the shell starts the program: one copy runs, never two on one port. A
-  WMI cmd that made the folder in time keeps its pid. A hook
+  one process alone can make, and every other start makes it first too
+  (PowerShell's through the shell, a direct start). When the WMI cmd is
+  slower than 3 s, PowerShell makes that folder first, so the WMI cmd
+  starts nothing, and stops it before the shell starts the program: one
+  copy runs, never two on one port. A WMI cmd that made the folder in time
+  keeps its pid. A hook
   starts the flusher while it goes on (spawnDetachedAsync) and prints its
   answer first; before it exits it waits for the start (settleLaunches),
   within its host's timeout, so a slow PowerShell never costs the answer.
+  A hidden cmd starts the hook's PowerShell, so PowerShell is not in
+  Node's job: when the hook's time ends first (a cold or busy machine),
+  PowerShell finishes the start on its own.
   An exit handler, which cannot wait, starts it at once. The service's
   start waits for PowerShell (0.2 to 0.5 s) for the pid it records; that
   pid is cmd's, and `taskkill /T` stops both. The script works in ConstrainedLanguage mode

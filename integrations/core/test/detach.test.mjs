@@ -20,6 +20,10 @@ const core = await import(CORE_URL);
 const windows = process.platform === 'win32';
 const quiet = { warn() {}, warnOnce() {}, debug() {} };
 const root = tempDir('qm-core-detach-');
+// The pids of what the tests started and have not yet seen stopped: at the
+// end, what a failed test left running is stopped. A pid is taken out once
+// its process is stopped, since Windows soon gives it to another process
+// (another test file's flusher) and taskkill /T would stop that one's tree.
 const started = new Set();
 const servers = new Set();
 after(async () => {
@@ -28,6 +32,7 @@ after(async () => {
 });
 
 function stop(pid) {
+  started.delete(pid);
   try {
     if (windows) execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
     else process.kill(-pid, 'SIGKILL');
@@ -239,6 +244,43 @@ test('Windows: the launcher runs in ConstrainedLanguage mode; without PowerShell
   assert.equal(core.launcherCheck({ powershell: 'C:\\no\\such\\powershell.exe' }).ok, false);
 });
 
+test('Windows: a start still under way when its hook\'s time ends finishes on its own, once', { skip: !windows && 'Windows only' }, async (t) => {
+  // A hook that starts a program as it starts the flusher, waits 300 ms for
+  // the start (its time is up) and exits. Its PowerShell is slow (a cold or
+  // busy machine: 2.5 s before it asks WMI; through the shell, in
+  // ConstrainedLanguage mode), or WMI's cmd never runs and
+  // PowerShell waits 3 s for it (an endpoint rule), or that cmd is 4 s late.
+  const hook = path.join(root, 'hook-cut.mjs');
+  fs.writeFileSync(hook, `
+import { settleLaunches, spawnDetachedAsync } from ${JSON.stringify(CORE_URL)};
+const [logFile, mode] = process.argv.slice(2);
+const options = { logFile, ...{ wmi: { psSlowMs: 2500 }, shell: { psSlowMs: 2500, wmi: false, constrained: true }, decoy: { wmiDecoy: true }, late: { wmiSlow: true } }[mode] };
+spawnDetachedAsync(process.execPath, ['-e', "console.log('cut ' + process.pid); setTimeout(() => {}, 30000)"], options);
+await settleLaunches(300);
+process.exit(0);
+`);
+  for (const mode of ['wmi', 'shell', 'decoy', 'late']) {
+    const logFile = path.join(root, `cut-${mode}.log`);
+    const begun = Date.now();
+    const code = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [hook, logFile, mode], { stdio: 'ignore', windowsHide: true });
+      child.on('error', reject);
+      child.on('exit', resolve);
+    });
+    const ms = Date.now() - begun;
+    t.diagnostic(`${mode}: the hook exited after ${ms} ms`);
+    assert.equal(code, 0, mode);
+    assert.ok(ms < 2000, `${mode}: the hook ended before its start did (${ms} ms)`);
+    await waitFor(() => fs.existsSync(logFile) && /cut \d+/.test(fs.readFileSync(logFile, 'utf8')), 12_000, `${mode}: the program, started after its hook ended`);
+    const pid = Number(/cut (\d+)/.exec(fs.readFileSync(logFile, 'utf8'))[1]);
+    started.add(pid);
+    // Until a late cmd of WMI would have run it a second time.
+    await sleep(mode === 'late' ? 3000 : 1000);
+    assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 1, `${mode}: started once`);
+    stop(pid);
+  }
+});
+
 // A stub of the service, started for uvx: prints a line, then answers /health.
 const STUB = path.join(root, 'stub-service.mjs');
 fs.writeFileSync(STUB, `
@@ -292,6 +334,7 @@ test('the service starts through spawnDetached: its log, its lock with the pid, 
     const stopped = await auto.stopService(env);
     assert.equal(stopped.stopped, true, `${mode}: ${stopped.message}`);
     await waitFor(async () => !(await fetch(`${settings.url}/health`).catch(() => null)), 10_000, `${mode}: the stub to stop`);
+    started.delete(result.pid);
     if (mode === 'direct') assert.ok(fs.existsSync(path.join(paths.dir, core.DIRECT_START_FILE)), 'the direct start is recorded');
     // Another starter took the lock while this one started: what it started is stopped.
     auto.resetAutostartMemo();
@@ -308,6 +351,7 @@ test('the service starts through spawnDetached: its log, its lock with the pid, 
     });
     assert.equal(lost.state, 'starting', mode);
     await waitFor(() => !core.alive(extraPid), 10_000, `${mode}: the extra start to be stopped`);
+    started.delete(extraPid);
     await sleep(300);
     assert.equal(await fetch(`${settings.url}/health`).then(() => true, () => false), false, `${mode}: nothing answers`);
     fs.rmSync(paths.lock, { force: true });
@@ -437,12 +481,15 @@ test('Windows: a slow module ahead of Windows PowerShell\'s own does not slow a 
   const { folder, mark } = slowModuleFolder(path.join(root, 'slow-modules'));
   const own = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'Modules');
   const callerPath = `${folder};${own}`;
-  const say = ['-e', "console.log('modpath ' + (process.env.PSModulePath || '(none)')); setTimeout(() => {}, 30000)"];
+  // The program says its module path and the names of its QUOTEMEM_ variables.
+  const say = ['-e', "console.log('modpath ' + (process.env.PSModulePath || '(none)') + ' vars ' + Object.keys(process.env).filter((k) => k.toUpperCase().startsWith('QUOTEMEM_')).sort().join(',')); setTimeout(() => {}, 30000)"];
+  const vars = Object.keys(process.env).filter((k) => k.toUpperCase().startsWith('QUOTEMEM_')).sort().join(',');
   const cases = [
     { name: 'wmi', options: {}, path: callerPath, via: 'wmi' },
     { name: 'constrained', options: { constrained: true }, path: callerPath, via: 'wmi' },
     { name: 'shell', options: { wmi: false }, path: callerPath, via: 'shell' },
     { name: 'none', options: {}, path: null, via: 'wmi' },
+    { name: 'shell-none', options: { wmi: false }, path: null, via: 'shell' },
   ];
   for (const one of cases) {
     const logFile = path.join(root, `modpath-${one.name}.log`);
@@ -455,7 +502,7 @@ test('Windows: a slow module ahead of Windows PowerShell\'s own does not slow a 
     assert.equal(child.via, one.via, one.name);
     assert.ok(ms < 6000, `${one.name}: the start took ${ms} ms`);
     await readSoon(logFile, /modpath /);
-    assert.equal(fs.readFileSync(logFile, 'utf8').trim(), `modpath ${one.path ?? '(none)'}`, `${one.name}: the program's module path`);
+    assert.equal(fs.readFileSync(logFile, 'utf8').trim(), `modpath ${one.path ?? '(none)'} vars ${vars}`, `${one.name}: the program's module path, and none of the launcher's variables`);
     stop(child.pid);
     started.delete(child.pid);
   }
@@ -468,6 +515,7 @@ test('Windows: a slow module ahead of Windows PowerShell\'s own does not slow a 
   assert.equal(later.via, 'wmi', `the hook's start (${asyncMs} ms)`);
   assert.ok(asyncMs < 6000, `the hook's start took ${asyncMs} ms`);
   await readSoon(asyncLog, /modpath /);
+  assert.equal(fs.readFileSync(asyncLog, 'utf8').trim(), `modpath ${callerPath} vars ${vars}`, 'the hook\'s start: the same');
   stop(later.pid);
   started.delete(later.pid);
   // doctor's check, a pid's command line (`quotemem stop`) and a port's owner

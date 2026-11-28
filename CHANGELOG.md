@@ -46,6 +46,10 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   the service, and the one `quotemem doctor` and `quotemem stop` use, now
   looks for its cmdlets in Windows PowerShell's own module folders first.
   The started program gets the module path of the agent that started it.
+- **A slow background start on Windows still sends.** When Windows
+  PowerShell takes longer to start the background sender than a hook may
+  wait (a cold or busy machine), it now finishes the start after the hook
+  has ended, and the batch or forget is sent then.
 - **No background send waits for the next prompt.** A send asked for while
   the background sender was still starting, a forget included, now starts
   once that start is done, and a hook waits for that start before it exits.
