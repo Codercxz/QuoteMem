@@ -13,7 +13,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { HIT, TOKEN, plan, sleep, stubServer, tempDir, treeTexts, waitFor } from '../../core/test/helpers.mjs';
+import { HIT, IN_TURN_FORGET, TOKEN, plan, sleep, stubServer, tempDir, treeTexts, waitFor } from '../../core/test/helpers.mjs';
 
 const PLUGIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HOOK = path.join(PLUGIN, 'scripts', 'hook.mjs');
@@ -126,6 +126,7 @@ test('capture: one /memory/add per 3 user turns, sent in the background, hooks p
   await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the batch');
   const add = server.of('/memory/add')[0];
   assert.ok(results[2].stop.end < add.at + 1500, `Stop hook took ${results[2].stop.ms} ms and ended ${results[2].stop.end - add.at} ms after the batch arrived`);
+  if (process.platform !== 'win32') assert.ok(results[2].stop.ms < 1500, `Stop hook took ${results[2].stop.ms} ms`);
   assert.equal(add.headers.authorization, `Bearer ${TOKEN}`);
   assert.equal(add.body.user_id, 'quei');
   assert.equal(add.body.session_id, 'claude-code:sess-a');
@@ -216,7 +217,7 @@ test('forget: silent; earlier turns are stored first, the model gets one note na
     '/memory/forget/prepare': (body) => { order.push('prepare'); return { body: plan(body) }; },
     '/memory/forget/confirm': () => { order.push('confirm'); return verified(1); },
   });
-  const cc = install(server);
+  const cc = install(server, { env: IN_TURN_FORGET });
   await cc.turn('sess-f', 1, 'I live in Lisbon.', 'Noted.');
   await cc.turn('sess-f', 2, 'My sister is called Ana.', 'Nice.');
   const forget = await cc.prompt('sess-f', 'prompt-3', 'Please forget that my sister is called Ana.');
@@ -247,7 +248,7 @@ test('forget: nothing matched is never reported as done; Chinese requests work',
     '/memory/add': ADDED,
     '/memory/forget/prepare': () => ({ body: { status: 'nothing_matched', candidates: [] } }),
   });
-  const cc = install(server);
+  const cc = install(server, { env: IN_TURN_FORGET });
   const note = context(await cc.prompt('sess-zh', 'p1', '请忘掉我住在里斯本这件事'));
   assert.ok(note.startsWith(FORGET_HEADER));
   assert.match(note, /so nothing was forgotten/);
@@ -276,18 +277,46 @@ test('session end: the rest is handed to a detached flusher; the hook returns at
   assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['I am allergic to peanuts.', 'Noted.', 'My birthday is on 3 May.', 'Noted.']);
 });
 
+test('session end: a hook process slow to start (a loaded computer) still ends within the 1.5 s budget, counted from its start', async () => {
+  const server = await serve({ '/memory/add': ADDED });
+  // Each hook process is held 500 ms before its modules load, and SessionEnd's
+  // start of the background sender takes 2.5 s (a busy machine), longer than
+  // the hook may wait for it.
+  const slow = path.join(root, 'slow-start.cjs');
+  fs.writeFileSync(slow, [
+    'const end = Date.now() + 500;',
+    'while (Date.now() < end) { /* a slow start */ }',
+    "if (process.argv.includes('SessionEnd')) process.env.QUOTEMEM_TEST_LAUNCH_DELAY_MS = '2500';",
+  ].join('\n'));
+  const cc = install(server, { env: { NODE_OPTIONS: `--require "${slow.replaceAll('\\', '/')}"` } });
+  await cc.turn('sess-s', 1, 'I am allergic to peanuts.', 'Noted.');
+  await cc.turn('sess-s', 2, 'My birthday is on 3 May.', 'Noted.');
+  const ended = await cc.end('sess-s');
+  assert.deepEqual([ended.code, ended.out, ended.err], [0, '', '']);
+  assert.ok(ended.ms < 1300, `SessionEnd took ${ended.ms} ms from its start (budget 1.5 s)`);
+  // The start did not end before the hook did: the batch stays queued, and the next hook sends it.
+  await cc.prompt('sess-t', 'prompt-1', 'Hello.');
+  await waitFor(() => server.of('/memory/add').length === 1, 10_000, 'the background flush');
+  assert.deepEqual(server.of('/memory/add')[0].body.messages.map((m) => m.content), ['I am allergic to peanuts.', 'Noted.', 'My birthday is on 3 May.', 'Noted.']);
+});
+
 test('idle: a chat left open is saved after QUOTEMEM_IDLE_FLUSH_MS by a flusher that waits, with no later hook', async () => {
   const server = await serve({ '/memory/add': ADDED });
-  const cc = install(server, { env: { QUOTEMEM_IDLE_FLUSH_MS: '1200', QUOTEMEM_DEBUG: '1' } });
+  // On Windows the Stop hook also waits for PowerShell's start of the
+  // flusher (a busy machine takes over a second): an idle time longer than
+  // that start tells a Stop that waited for the idle time from a slow start.
+  const IDLE = process.platform === 'win32' ? 5000 : 1200;
+  const cc = install(server, { env: { QUOTEMEM_IDLE_FLUSH_MS: String(IDLE), QUOTEMEM_DEBUG: '1' } });
   await cc.prompt('sess-i', 'prompt-1', 'My kite is orange.');
   const at = Date.now();
   const stopped = await cc.stop('sess-i', 'prompt-1', 'Noted.');
   assert.deepEqual([stopped.code, stopped.out, stopped.err], [0, '', '']);
-  assert.ok(stopped.ms < 1200, `the Stop hook did not wait for the idle time (${stopped.ms} ms)`);
+  assert.ok(stopped.ms < IDLE, `the Stop hook did not wait for the idle time (${stopped.ms} ms)`);
   assert.equal(server.of('/memory/add').length, 0, 'nothing is saved before the idle time');
-  await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the idle save');
+  await waitFor(() => server.of('/memory/add').length === 1, IDLE + 8000, 'the idle save');
   const [add] = server.of('/memory/add');
-  assert.ok(add.at - at >= 1200, `saved after the idle time (${add.at - at} ms)`);
+  assert.ok(add.at - at >= IDLE, `saved after the idle time (${add.at - at} ms)`);
+  assert.ok(stopped.end <= add.at, `the Stop hook ended before the idle save (${add.at - stopped.end} ms)`);
   assert.equal(add.body.session_id, 'claude-code:sess-i');
   assert.deepEqual(add.body.messages.map((m) => [m.role, m.content]), [['user', 'My kite is orange.'], ['assistant', 'Noted.']]);
   await waitFor(() => /flusher exit: .*no idle chat left/.test(cc.logText()), 8000, 'the waiting flusher to exit');

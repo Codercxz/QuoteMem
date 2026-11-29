@@ -83,6 +83,8 @@ const LEGACY_JOB_FILE = /^\d{15}-\d+-\d{6}-[0-9a-f]{16}\.json$/;
 // How often one queue object looks for files of the earlier layout.
 const LEGACY_CHECK_MS = 3_600_000;
 const FLUSHER_STALE_MS = 60_000;
+// How long a flusher just started may take to hold its lock (Node's start).
+const FLUSHER_ADOPT_MS = 2000;
 // The waiting flusher refreshes the idle lock at every wake (at most a minute
 // apart): a lock older than this is taken as left by a crash or a sleep.
 export const IDLE_LOCK_STALE_MS = 180_000;
@@ -246,17 +248,21 @@ export class DiskQueue {
   }
 
   /**
-   * Whether a forget of this owner queued at or after `since` (ms) is still
-   * queued with no outcome. Reads only the job files named as queued since
-   * then; a file that cannot be read is no pending forget.
+   * When the newest forget of this owner still queued with no outcome was
+   * queued (ms, from its file name), or null when none is. One reading of
+   * the queue tells both whether a forget waits and how long it has: two
+   * readings could see a forget that ends between them as both waiting and
+   * old. A file that cannot be read is no pending forget.
    */
-  forgetPending(since) {
+  newestPendingForget() {
+    let newest = null;
     for (const entry of this.entries()) {
-      if (Number(JOB_FILE.exec(entry.name)[1]) < since) continue;
+      const stamp = Number(JOB_FILE.exec(entry.name)[1]);
+      if (newest !== null && stamp <= newest) continue;
       const job = readJson(entry.file);
-      if (job?.kind === 'forget' && typeof job.request_id === 'string' && !this.result(job.request_id)) return true;
+      if (job?.kind === 'forget' && typeof job.request_id === 'string' && !this.result(job.request_id)) newest = stamp;
     }
-    return false;
+    return newest;
   }
 
   /**
@@ -329,6 +335,15 @@ export class DiskQueue {
   /** Whether a live flusher holds the lock. */
   flusherRunning() {
     return lockHeld(this.lockFile, { staleMs: FLUSHER_STALE_MS });
+  }
+
+  /**
+   * Whether a flusher this process started is still on its way: its start
+   * is under way (on Windows PowerShell can take seconds on a busy
+   * machine), or it started within `ms` and may not hold its lock yet.
+   */
+  flusherStarting(ms = FLUSHER_ADOPT_MS) {
+    return Boolean(this.launching) || (this.launchedAt > 0 && Date.now() - this.launchedAt < ms);
   }
 
   /** Whether a live flusher waits for the idle chats of this service's owners (the idle lock). */
@@ -420,7 +435,7 @@ export class DiskQueue {
         return true;
       }
       this.launching = spawnDetachedAsync(execPath, [FLUSHER_PATH], options)
-        .then((child) => started(child).on('error', failed), (error) => { releaseLock(handle); failed(error); })
+        .then((child) => { this.launchedAt = Date.now(); return started(child).on('error', failed); }, (error) => { releaseLock(handle); failed(error); })
         .finally(() => { this.launching = null; });
       return true;
     } catch (error) {

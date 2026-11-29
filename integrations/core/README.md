@@ -897,9 +897,12 @@ least), a session after a week.
   (PowerShell's through the shell, a direct start). When the WMI cmd is
   slower than 3 s, PowerShell makes that folder first, so the WMI cmd
   starts nothing, and stops it before the shell starts the program: one
-  copy runs, never two on one port. A WMI cmd that made the folder in time
-  keeps its pid. A hook
-  starts the flusher while it goes on (spawnDetachedAsync) and prints its
+  copy runs, never two on one port. It stops that cmd only while the
+  process with its pid has its command line and started before WMI
+  answered (a pid Windows gave to another program is left alone), and
+  every WMI call has a 6 s time limit. A WMI cmd that made the folder in
+  time keeps its pid. A hook starts the flusher while it goes on
+  (spawnDetachedAsync) and prints its
   answer first; before it exits it waits for the start (settleLaunches),
   within its host's timeout, so a slow PowerShell never costs the answer.
   A hidden cmd starts the hook's PowerShell, so PowerShell is not in
@@ -907,10 +910,13 @@ least), a session after a week.
   PowerShell finishes the start on its own.
   An exit handler, which cannot wait, starts it at once. The service's
   start waits for PowerShell (0.2 to 0.5 s) for the pid it records; that
-  pid is cmd's, and `taskkill /T` stops both. The script works in ConstrainedLanguage mode
-  (AppLocker, WDAC). Windows PowerShell loads even its own cmdlets on first
-  use, along its module path, so every PowerShell the core starts
-  (`powershellEnv`) looks in Windows PowerShell's own module folders first:
+  pid is cmd's. `quotemem stop` stops cmd and what it started in one
+  PowerShell step that first reads that the process with that pid is the
+  service (a pid Windows gave to another program is left alone). The
+  script works in ConstrainedLanguage mode (AppLocker, WDAC). Windows
+  PowerShell loads even its own cmdlets on first use, along its module
+  path, so every PowerShell the core starts (`powershellEnv`) looks in
+  Windows PowerShell's own module folders first:
   a large module elsewhere on the path (AWSPowerShell) is not read. The
   script then gives the program the module path the caller had. The pid
   comes from a file PowerShell writes, and a file cmd writes first says it

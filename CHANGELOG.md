@@ -50,6 +50,21 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   PowerShell takes longer to start the background sender than a hook may
   wait (a cold or busy machine), it now finishes the start after the hook
   has ended, and the batch or forget is sent then.
+- **On Windows the plugins stop only their own processes.** When a
+  background start, a service start or `quotemem stop` stops a process the
+  plugins started, it first checks, in the same step, that the process with
+  that pid still has that command line, so a program Windows has since given
+  the pid keeps running. Each WMI call of a background start has a 6-second
+  time limit.
+- **A new chat's first question waits for a slow background start.** When the
+  first memory question of a new chat sends what other chats left unsent, it
+  now keeps waiting, within its 3 seconds, while the background sender it
+  started is still starting (on Windows through PowerShell), so it finds what
+  a chat closed just now said.
+- **Hooks count their time from their own start.** The Claude Code, Codex and
+  hook-command plugins now count a hook's time limit from the moment its
+  process started, as the host does, so a hook ends within the host's limit
+  on a loaded computer too.
 - **No background send waits for the next prompt.** A send asked for while
   the background sender was still starting, a forget included, now starts
   once that start is done, and a hook waits for that start before it exits.

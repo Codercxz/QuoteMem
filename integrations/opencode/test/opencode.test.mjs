@@ -17,7 +17,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { HIT, TOKEN, WINDOWS_ENV, plan, sleep, stubServer, tempDir, waitFor } from '../../core/test/helpers.mjs';
+import { HIT, IN_TURN_FORGET, TOKEN, WINDOWS_ENV, plan, sleep, stubServer, tempDir, waitFor } from '../../core/test/helpers.mjs';
 
 const HERE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const adapter = await import(pathToFileURL(path.join(HERE, 'adapter.js')).href);
@@ -281,7 +281,7 @@ test('1.x: silent forget runs after the pending turns are stored, then one note'
     },
     '/memory/forget/confirm': () => verified(1),
   });
-  const host = await v1(env(server.url));
+  const host = await v1(env(server.url, IN_TURN_FORGET));
   await host.turn('ses_F', 'I live in Lisbon.', 'Lisbon, noted.');
   await host.turn('ses_F', 'My cat is Miso.', 'Miso!');
   const u = await host.user('ses_F', 'Please forget that I live in Lisbon.');

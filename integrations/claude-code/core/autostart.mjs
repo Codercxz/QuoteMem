@@ -34,7 +34,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { lockOwned, readJson, tryLock, writeFileAtomic } from './lock.mjs';
-import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, powershellEnv, spawnDetached } from './proc.mjs';
+import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, powershellEnv, powershellPath, spawnDetached } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
 export const SERVICE_RELEASE = '0.3.3';
@@ -268,7 +268,7 @@ export function commandLineOf(pid, { windows = true } = {}) {
     }
     if (process.platform === 'win32') {
       if (!windows) return null;
-      const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      const out = execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command',
         `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`], { env: powershellEnv(), encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
       return out.trim() || null;
     }
@@ -355,12 +355,65 @@ function endpointOf(url) {
   }
 }
 
-/** Stop a just-started process: its whole process group on POSIX, its tree on Windows. */
-function abort(pid) {
+// Windows: stop the process with a pid and the processes it started, in
+// one PowerShell step that reads them all first and stops only what it
+// read: the process must be the service (its command line as
+// isServiceCommand reads it), and a process counts as one it started only
+// when its parent pid is that one's and it started later (a process whose
+// parent ended long ago keeps that pid as its parent's, and another program
+// may have it now). Windows soon gives a stopped process's pid to another
+// program; one read just before it is stopped is the one stopped.
+// Prints `stopped`, `gone` (no process has the pid) or `other` (another
+// program has it); exit 3 when WMI did not answer (nothing was stopped).
+const STOP_TREE_SCRIPT = [
+  '$id = [int]$env:QUOTEMEM_STOP_PID',
+  'try { $all = @(Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 6 -ErrorAction Stop) } catch { exit 3 }',
+  '$p = @($all | Where-Object { $_.ProcessId -eq $id }) | Select-Object -First 1',
+  "if (-not $p) { 'gone'; exit 0 }",
+  '$l = [string]$p.CommandLine',
+  "if (-not ($l -match 'quotemem' -and $l -cmatch '\\bserve\\b')) { 'other'; exit 0 }",
+  '$tree = @($p)',
+  '$i = 0',
+  'while ($i -lt $tree.Count -and $i -lt 256) { $q = $tree[$i]; $tree += @($all | Where-Object { $_.ParentProcessId -eq $q.ProcessId -and $_.ProcessId -ne $q.ProcessId -and $_.CreationDate -ge $q.CreationDate }); $i = $i + 1 }',
+  'foreach ($q in $tree) { $null = Invoke-CimMethod -InputObject $q -MethodName Terminate -OperationTimeoutSec 6 -ErrorAction SilentlyContinue }',
+  "'stopped'",
+].join('; ');
+
+/**
+ * Windows: stop the service process `pid` and its tree (STOP_TREE_SCRIPT).
+ * @returns {'stopped'|'gone'|'other'|null} null when it could not be read.
+ */
+export function stopServiceTree(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
   try {
-    if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 15_000 });
-    else process.kill(-pid, 'SIGTERM');
+    const out = execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', STOP_TREE_SCRIPT], {
+      env: { ...powershellEnv(), QUOTEMEM_STOP_PID: String(pid) }, encoding: 'utf8', timeout: 15_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const word = out.trim().split(/\r?\n/).at(-1);
+    return ['stopped', 'gone', 'other'].includes(word) ? word : null;
   } catch {
+    return null;
+  }
+}
+
+/**
+ * Stop a just-started process: its whole process group on POSIX, its tree on
+ * Windows. Only while its pid is still the service's: a start that failed at
+ * once has exited, and Windows soon gives its pid to another program, which
+ * is left alone (its command line says it is not the service). On Windows
+ * the check and the stop are one step (stopServiceTree).
+ */
+function abort(pid) {
+  if (process.platform === 'win32') {
+    stopServiceTree(pid);
+    return;
+  }
+  const line = commandLineOf(pid);
+  if (line !== null && !isServiceCommand(line)) return;
+  try {
+    process.kill(-pid, 'SIGTERM');
+  } catch {
+    // not a group leader
     try { process.kill(pid); } catch { /* gone */ }
   }
 }
@@ -586,14 +639,11 @@ export async function stopService(env = process.env, { waitMs = 15_000 } = {}) {
 
 // Stop a started service process: its whole process group on POSIX (uvx and
 // the service under it), SIGTERM and then SIGKILL after `waitMs`; its tree on
-// Windows. Whether it is gone.
+// Windows, only while the pid is still the service's (stopServiceTree reads
+// it again in the step that stops it). Whether it is gone.
 async function stopProcess(pid, waitMs) {
   if (process.platform === 'win32') {
-    try {
-      execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 15_000 });
-    } catch {
-      // checked below
-    }
+    stopServiceTree(pid);
   } else {
     const signal = (name) => {
       try { process.kill(-pid, name); } catch { try { process.kill(pid, name); } catch { /* gone */ } }

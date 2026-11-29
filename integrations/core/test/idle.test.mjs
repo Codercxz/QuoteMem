@@ -14,7 +14,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, TOKEN, plan, sleep, stubServer, tempDir, testSettings, waitFor } from './helpers.mjs';
+import { CORE, TOKEN, ownProcesses, plan, sleep, stopOwn, stubServer, tempDir, testSettings, waitFor } from './helpers.mjs';
 
 const CORE_URL = pathToFileURL(path.join(CORE, 'index.mjs')).href;
 const core = await import(CORE_URL);
@@ -32,11 +32,13 @@ const root = tempDir('qm-core-idle-');
 const servers = new Set();
 const stateDirs = new Set();
 after(async () => {
-  // Stop a flusher a failed test left waiting.
+  // Stop a flusher a failed test left waiting: only while the lock's pid is
+  // still a flusher that started before the lock was last written (Windows
+  // gives a gone flusher's pid to the next process it starts).
   for (const dir of stateDirs) {
     for (const lock of idleLocks(dir)) {
       const pid = readJson(lock)?.pid;
-      if (Number.isInteger(pid) && pid !== process.pid) kill(pid);
+      if (Number.isInteger(pid) && pid !== process.pid) stopFlusher(pid, lock);
     }
   }
   await Promise.all([...servers].map((s) => s.close()));
@@ -48,13 +50,16 @@ async function serve(handlers, port, options = {}) {
 }
 const stored = () => ({ body: { success: true, outcome: { added: 1 } } });
 
-function kill(pid) {
-  try {
-    if (windows) execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-    else process.kill(pid, 'SIGKILL');
-  } catch {
-    // gone
-  }
+// The flusher that holds an idle lock, with what started it, stopped only
+// if the lock's pid is still its process: the flusher (flusher.mjs) or, on
+// Windows, the cmd.exe that starts it (its command line names the
+// launcher's variables), started before the lock was last written. Its pid
+// (none: it had gone).
+const FLUSHER_MARKS = ['flusher.mjs', 'QUOTEMEM_LAUNCH_'];
+function stopFlusher(pid, lock) {
+  let mtime;
+  try { mtime = fs.statSync(lock).mtimeMs; } catch { return []; }
+  return stopOwn(FLUSHER_MARKS, { pids: [pid], before: mtime + 1000, tree: true });
 }
 
 function alive(pid) {
@@ -138,9 +143,10 @@ const exits = (log) => log.split('\n').filter((line) => line.includes('flusher e
 
 // The flusher that waited is gone and left no lock. Without its pid: the
 // lock is gone and `count` flushers wrote their last log line (it comes
-// after the lock is released).
+// after the lock is released). With it: that flusher wrote its last line,
+// or no process has the pid (on Windows a later process may have taken it).
 async function exited(hooks, pid, count = 1) {
-  const gone = () => (pid ? !alive(pid) : exits(hooks.log()).length >= count);
+  const gone = () => (pid ? exits(hooks.log()).some((line) => line.includes(` pid=${pid} `)) || !alive(pid) : exits(hooks.log()).length >= count);
   await waitFor(() => !fs.existsSync(hooks.queue.idleLockFile) && gone(), 8000 * SLOW, 'the waiting flusher to exit');
 }
 
@@ -168,9 +174,11 @@ test('idle: one flusher wakes after the idle time and saves exactly the pending 
 test('idle: a new turn while the flusher waits moves the time; the same flusher saves both', async () => {
   const server = await serve({ '/memory/add': stored });
   const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1500) });
-  await hooks.turn('A', 1, 'My kite is orange.');
+  const first = await hooks.turn('A', 1, 'My kite is orange.');
   const { pid, nonce } = hooks.lock() ?? {};
-  await sleep(900 * SLOW);
+  // From the reply's start, as the idle time runs from its write (its hook
+  // then waits for the flusher's start, which a busy Windows slows).
+  await sleep(Math.max(0, first + 900 * SLOW - Date.now()));
   const last = await hooks.turn('A', 2, 'My bike is blue.');
   if (windows) {
     // The same lock: on Windows its pid moves from the cmd.exe that starts the flusher to the flusher.
@@ -219,7 +227,7 @@ test('idle: two chats with different idle times are saved each at its own time b
   const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1500) });
   const aLast = await hooks.turn('A', 1, 'Chat A says the kite is orange.');
   const pid = hooks.lock()?.pid;
-  await sleep(1000 * SLOW);
+  await sleep(Math.max(0, aLast + 1000 * SLOW - Date.now()));
   const bLast = await hooks.turn('B', 1, 'Chat B says the bike is blue.');
   await waitFor(() => server.of('/memory/add').length === 2, 8000 * SLOW, 'both chats');
   const [first, second] = server.of('/memory/add');
@@ -425,29 +433,36 @@ test('idle: a forget kept while a chat\'s turn was in flight runs again after th
 
 test('idle: a flusher killed while it waited leaves a stale lock; the next hook starts a new one that saves every turn', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1200) });
+  // Long enough for turn 2 to come within the idle time after the checks of who holds the lock.
+  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(3000) });
   await hooks.turn('A', 1, 'My kite is orange.');
+  // The lock's pid: the flusher's, or on Windows the cmd.exe that started it, until the flusher takes the lock.
   const pid = hooks.lock()?.pid;
   assert.ok(pid);
-  kill(pid);
-  await waitFor(() => !alive(pid), 5000 * SLOW, 'the flusher to die');
+  const killedAt = Date.now();
+  assert.deepEqual(stopFlusher(pid, hooks.queue.idleLockFile), [pid]);
+  await waitFor(() => ownProcesses(FLUSHER_MARKS, { pids: [pid], before: killedAt }).length === 0, 5000 * SLOW, 'the flusher to die');
   assert.ok(fs.existsSync(hooks.queue.idleLockFile), 'its lock stays');
   await hooks.turn('A', 2, 'My bike is blue.');
   const next = hooks.lock()?.pid;
   assert.ok(next && next !== pid, 'a new flusher took the lock');
-  await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the idle save');
+  await waitFor(() => server.of('/memory/add').length === 1, 8000 * SLOW, 'the idle save');
   assert.deepEqual(users(server.of('/memory/add')[0]), ['My kite is orange.', 'My bike is blue.']);
   await exited(hooks, next);
 });
 
 test('idle: a flusher lives a bounded time past the idle time, then hands a chat still in use to a new one', async () => {
   const server = await serve({ '/memory/add': stored });
-  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(1200), QUOTEMEM_TEST_IDLE_LIFE_MS: idle(200) });
-  await hooks.turn('A', 1, 'My kite is orange.');
-  const pid = hooks.lock()?.pid;
-  await sleep(700 * SLOW);
+  const hooks = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: idle(2000), QUOTEMEM_TEST_IDLE_LIFE_MS: idle(200) });
+  // Turn 2 comes while the chat is still in use (before its idle time, from
+  // the reply's write) and after the first flusher's life ends (its start,
+  // plus the idle time, plus its life): it then hands the chat over. Timed
+  // from the reply's start, as the reply's hook also waits for that start.
+  const first = await hooks.turn('A', 1, 'My kite is orange.');
+  await sleep(Math.max(300 * SLOW, first + 1000 * SLOW - Date.now()));
   await hooks.turn('A', 2, 'My bike is blue.');
-  await waitFor(() => !alive(pid), 6000 * SLOW, 'the first flusher to end its life');
+  assert.equal(server.of('/memory/add').length, 0, 'turn 2 came before the idle time');
+  await waitFor(() => /flusher exit: .*handed over/.test(hooks.log()), 8000 * SLOW, 'the first flusher to end its life');
   await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the idle save by the next one');
   assert.deepEqual(users(server.of('/memory/add')[0]), ['My kite is orange.', 'My bike is blue.']);
   await exited(hooks, null, 2);
@@ -464,13 +479,16 @@ test('idle: the token is in no argument and no log line; a piped caller sees the
   const ms = Date.now() - t0;
   const pid = hooks.lock()?.pid;
   assert.ok(pid && alive(pid), 'the flusher waits');
-  assert.ok(ms < 1500 * SLOW, `the hook's pipes closed before the idle time (${ms} ms)`);
+  // On Windows the hook also waits for PowerShell's start of the flusher,
+  // which a busy machine slows: it ended before the idle save.
+  if (!windows) assert.ok(ms < 1500, `the hook's pipes closed before the idle time (${ms} ms)`);
   if (!windows) {
     const args = execFileSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8' });
     assert.match(args, /flusher\.mjs/);
     assert.ok(!args.includes(TOKEN), 'no token in its arguments');
   }
   await waitFor(() => server.of('/memory/add').length === 1, 6000 * SLOW, 'the idle save');
+  assert.ok(t0 + ms < server.of('/memory/add')[0].at, `the hook's pipes closed before the idle save (${ms} ms)`);
   assert.equal(server.of('/memory/add')[0].headers.authorization, `Bearer ${TOKEN}`);
   await exited(hooks, pid);
   const files = fs.readdirSync(hooks.stateDir, { recursive: true }).map((name) => path.join(hooks.stateDir, String(name))).filter((file) => fs.statSync(file).isFile());

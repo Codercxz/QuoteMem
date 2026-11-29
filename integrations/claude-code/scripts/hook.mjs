@@ -9,17 +9,18 @@
 // output Claude Code reads (or nothing), so a slow or missing QuoteMem
 // service never blocks or changes a prompt. Diagnostics go to
 // <state>/quotemem.log, never to stdout or stderr, and never the token.
-import { settleLaunches } from '../core/index.mjs';
+import { processStartedAt, settleLaunches } from '../core/index.mjs';
 import { armIdle, runHook } from './adapter.mjs';
 
 const MAX_INPUT_BYTES = 16 * 1024 * 1024;
 const INPUT_WAIT_MS = 5000;
 const event = process.argv[2] || '';
 // A hard stop well inside Claude Code's limits: the prompt hook has 30 s
-// (hooks.json), and every SessionEnd hook shares a 1.5 s budget.
+// (hooks.json), and every SessionEnd hook shares a 1.5 s budget. Counted
+// from this process's start, as Claude Code counts them.
 const HARD_STOP_MS = event === 'UserPromptSubmit' ? 26_000 : event === 'SessionEnd' ? 1300 : 9000;
-const STARTED = Date.now();
-setTimeout(() => process.exit(0), HARD_STOP_MS).unref();
+const STARTED = processStartedAt();
+setTimeout(() => process.exit(0), Math.max(0, HARD_STOP_MS - (Date.now() - STARTED))).unref();
 
 function readInput() {
   return new Promise((resolve) => {

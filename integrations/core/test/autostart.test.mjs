@@ -13,7 +13,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-import { CORE, HIT, memoryLog, sleep, tempDir, waitFor } from './helpers.mjs';
+import { CORE, HIT, ended, memoryLog, ownProcesses, sleep, stopChild, stopOwn, tempDir, waitFor } from './helpers.mjs';
 
 const auto = await import(pathToFileURL(path.join(CORE, 'autostart.mjs')).href);
 const { resolveSettings } = await import(pathToFileURL(path.join(CORE, 'config.mjs')).href);
@@ -33,16 +33,23 @@ const windows = process.platform === 'win32';
 // starts the service returns within this, and the stub runs this much later.
 const AT_ONCE_MS = windows ? 6000 : 1500;
 const LAUNCH_MS = windows ? 10_000 : 3000;
-const started = new Set();
-const boxes = [];
-// Every stub the tests started, tracked or not: a detached stub left running
-// would outlive the test run.
+// What the tests started themselves, stopped through their handles; and,
+// at the end, every process still running from this file's temp folder
+// (the stubs the plugins started), found by its command line. Never a pid
+// kept from earlier: Windows gives the pid of a stopped stub to the next
+// process it starts, and stopping that pid would end another test file's
+// hook or flusher.
+const children = new Set();
+const mark = path.basename(root);
 after(() => {
-  for (const box of boxes) track(box);
-  for (const pid of started) {
-    try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
-  }
+  for (const child of children) stopChild(child);
+  stopOwn(mark);
 });
+/** A process this test file started (stopped at the end if it still runs). */
+function held(child) {
+  children.add(child);
+  return child;
+}
 
 // The stub `uvx`: records its pid and arguments, then (after STUB_DELAY_MS)
 // plays the service on the port it was given: it writes its token to the
@@ -159,7 +166,6 @@ function sandbox({ setup = true, serviceEnv = {} } = {}) {
   const uvx = writeUvx(bin, STUB);
   const record = path.join(home, 'starts.jsonl');
   const dataDir = path.join(home, 'data');
-  boxes.push({ record });
   if (setup) {
     fs.mkdirSync(path.join(home, '.quotemem'), { recursive: true, mode: 0o700 });
     const lines = Object.entries({ STUB_RECORD: record, QUOTEMEM_DATA_DIR: dataDir, QUOTEMEM_CHAT_API_KEY: 'sk-never-printed-1', ...serviceEnv })
@@ -196,10 +202,6 @@ function envOf(box, port, extra = {}) {
   };
 }
 
-function track(box) {
-  for (const { pid } of starts(box)) started.add(pid);
-}
-
 /** One plugin call in its own process (a hook): POST /memory/search, print what happened. */
 const CALLER = `
 const [core, envJson] = process.argv.slice(1);
@@ -234,7 +236,6 @@ test('a refused call starts the service once, even with 5 callers at the same ti
   const port = await freePort();
   const env = envOf(box, port);
   const results = await Promise.all(Array.from({ length: 5 }, () => caller(env)));
-  track(box);
   for (const r of results) {
     assert.equal(r.error, 'ECONNREFUSED', JSON.stringify(r));
     assert.ok(['started', 'starting'].includes(r.autostart), JSON.stringify(r));
@@ -285,7 +286,6 @@ test('a stale lock (its process is gone) is replaced; a start that just died is 
   const result = auto.ensureService(settings, { env: envOf(box, port) });
   assert.equal(result.state, 'started');
   await waitFor(() => starts(box).length === 1, LAUNCH_MS, 'the stub to start');
-  track(box);
   assert.equal(JSON.parse(fs.readFileSync(lockFile, 'utf8')).pid, result.pid);
   // While it runs (still starting), no second start.
   auto.resetAutostartMemo();
@@ -382,26 +382,24 @@ test('stop stops only the recorded process, after checking its command line', as
   const box = sandbox();
   const lockFile = path.join(box.home, '.quotemem', 'service.lock');
   // An unrelated process whose pid ended up in the lock (a reused pid).
-  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', windowsHide: true });
-  started.add(other.pid);
+  const other = held(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', windowsHide: true }));
   fs.writeFileSync(lockFile, JSON.stringify({ pid: other.pid, startedAt: Date.now(), nonce: 'n1' }), { mode: 0o600 });
   const refusedStop = await auto.stopService({ HOME: box.home, USERPROFILE: box.home }, { waitMs: 500 });
   assert.equal(refusedStop.stopped, false);
   assert.match(refusedStop.message, /not running/);
   assert.equal(auto.serviceState({ HOME: box.home, USERPROFILE: box.home }).record, null, 'the lock of a reused pid is dropped');
-  process.kill(other.pid, 0); // still alive
+  assert.equal(ended(other), false, 'still alive');
   // The recorded service: a process whose command line is `… quotemem serve`.
-  const service = spawn(box.uvx, ['--from', 'quotemem==0', 'quotemem', 'serve'], {
+  const service = held(spawn(box.uvx, ['--from', 'quotemem==0', 'quotemem', 'serve'], {
     detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, STUB_RECORD: box.record, STUB_MODE: 'hang' },
-  });
-  started.add(service.pid);
+  }));
   fs.writeFileSync(lockFile, JSON.stringify({ pid: service.pid, startedAt: Date.now(), nonce: 'n2' }), { mode: 0o600 });
   await waitFor(() => starts(box).length === 1, LAUNCH_MS, 'the stub service');
   const stop = await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
   assert.equal(stop.stopped, true, stop.message);
-  await waitFor(() => { try { process.kill(service.pid, 0); return false; } catch { return true; } }, 3000, 'the service to exit');
-  process.kill(other.pid, 0); // the unrelated process is untouched
-  process.kill(other.pid, 'SIGKILL');
+  await waitFor(() => ended(service), 3000, 'the service to exit');
+  assert.equal(ended(other), false, 'the unrelated process is untouched');
+  stopChild(other);
 });
 
 test('setup writes service.env 600 in a 700 folder and never prints a key', async () => {
@@ -519,12 +517,10 @@ test('a hook never waits for the start: the prompt returns at once and later pro
     const t0 = Date.now();
     const first = await memory.prompt({ session: 's1', turn: 't1', text: 'Where do I live?' });
     const took = Date.now() - t0;
-    track(box);
     assert.ok(took < AT_ONCE_MS, `the prompt waited ${took} ms`);
     assert.equal(first.kind, 'unavailable');
     assert.ok(!first.context.includes(SETUP_HEADER), 'no setup note while it starts');
     await waitFor(() => starts(box).length === 1, LAUNCH_MS, 'the start');
-    track(box);
     // The breaker did not open for a start in progress: the next question searches.
     let later = null;
     await waitFor(async () => {
@@ -552,7 +548,6 @@ test('the MCP server starts the service on demand and tells the model it is star
   try {
     await waitFor(() => out.includes('"id":2'), 8000, 'the tool answer');
     await waitFor(() => starts(box).length === 1, LAUNCH_MS, 'the start');
-    track(box);
     const answer = JSON.parse(out.trim().split('\n').find((l) => l.includes('"id":2')));
     assert.match(JSON.stringify(answer), /starting on this computer/);
   } finally {
@@ -572,15 +567,9 @@ test('the service log is cut once it grows past its cap', () => {
 
 /** A running process whose command line is `uvx … quotemem serve` (the stub, hanging). */
 function fakeService(box) {
-  const child = spawn(box.uvx, ['--from', 'quotemem==0', 'quotemem', 'serve'], {
+  return held(spawn(box.uvx, ['--from', 'quotemem==0', 'quotemem', 'serve'], {
     detached: true, stdio: 'ignore', windowsHide: true, env: { ...process.env, STUB_RECORD: box.record, STUB_MODE: 'hang' },
-  });
-  started.add(child.pid);
-  return child;
-}
-
-function gone(pid) {
-  try { process.kill(pid, 0); return false; } catch { return true; }
+  }));
 }
 
 test('a tool with another QUOTEMEM_URL port is told so once, and never waits for a start that is not its own', async () => {
@@ -606,7 +595,7 @@ test('a tool with another QUOTEMEM_URL port is told so once, and never waits for
   assert.equal(auto.ensureService(same, { env: envOf(box, portA) }).state, 'starting');
   assert.equal(starts(box).length, 1, 'nothing more started');
   await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
-  assert.ok(gone(service.pid));
+  assert.ok(ended(service));
 });
 
 test('the service gets its identity from service.env only, not from the tool that starts it', () => {
@@ -647,8 +636,7 @@ test('a recorded pid that another program reuses is replaced at once on POSIX, b
   const settings = resolveSettings({}, env, {});
   const lockFile = path.join(box.home, '.quotemem', 'service.lock');
   const { bootTime } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
-  const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', windowsHide: true });
-  started.add(other.pid);
+  const other = held(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', windowsHide: true }));
   const record = { pid: other.pid, startedAt: Date.now() - 2 * 60_000, nonce: 'nR', url: settings.url, boot: bootTime() };
   // Windows: the hook does not read the command line; it starts one detached check, at most every few minutes.
   fs.writeFileSync(lockFile, JSON.stringify(record), { mode: 0o600 });
@@ -666,7 +654,7 @@ test('a recorded pid that another program reuses is replaced at once on POSIX, b
   const check = spawnSync(process.execPath, calls[0].args, { encoding: 'utf8' });
   assert.equal(check.status, 0, check.stderr);
   assert.equal(fs.existsSync(lockFile), false);
-  process.kill(other.pid, 0);
+  assert.equal(ended(other), false);
   // POSIX: the command line is read at once, the lock replaced and the service started.
   if (!windows) {
     fs.writeFileSync(lockFile, JSON.stringify({ ...record, startedAt: Date.now() }), { mode: 0o600 });
@@ -674,10 +662,9 @@ test('a recorded pid that another program reuses is replaced at once on POSIX, b
     const result = auto.ensureService(settings, { env });
     assert.equal(result.state, 'started');
     await waitFor(() => starts(box).length === 1, LAUNCH_MS, 'the stub to start');
-    track(box);
   }
-  process.kill(other.pid, 0);
-  process.kill(other.pid, 'SIGKILL');
+  assert.equal(ended(other), false);
+  stopChild(other);
   await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
 });
 
@@ -688,11 +675,10 @@ test('a recorded pid that another program reuses is replaced at once on POSIX, b
  * it (null: no lock, started by hand).
  */
 async function olderService(box, port, seen, release) {
-  const old = spawn(box.uvx, ['--from', `quotemem==${release ?? '0.3.2'}`, 'quotemem', 'serve', '--port', String(port)], {
+  const old = held(spawn(box.uvx, ['--from', `quotemem==${release ?? '0.3.2'}`, 'quotemem', 'serve', '--port', String(port)], {
     detached: true, stdio: 'ignore', windowsHide: true,
     env: { ...process.env, STUB_RECORD: box.record, STUB_MODE: 'old', STUB_SEEN: seen, QUOTEMEM_DATA_DIR: box.dataDir },
-  });
-  started.add(old.pid);
+  }));
   if (release !== null) {
     const { bootTime } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
     fs.writeFileSync(path.join(box.home, '.quotemem', 'service.lock'), JSON.stringify({
@@ -713,10 +699,12 @@ const seenBy = (file, mode) => {
     return [];
   }
 };
-// A started stub with what it started (Windows: the shim and its node).
-function killTree(pid) {
-  if (windows) spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-  else try { process.kill(-pid, 'SIGKILL'); } catch { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+// A stub this file started, with what it started (Windows: the shim and its
+// node), while it still runs: its pid is still its own.
+function killTree(child) {
+  if (ended(child)) return;
+  if (windows) spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+  else try { process.kill(-child.pid, 'SIGKILL'); } catch { stopChild(child); }
 }
 
 test('after an upgrade, an older service the plugins started is replaced once; it gets no token and no content meanwhile', async () => {
@@ -735,8 +723,7 @@ test('after an upgrade, an older service the plugins started is replaced once; i
   // Within seconds the current release answers, proves itself, and gets the call.
   let answer = null;
   await waitFor(async () => { answer = await caller(env); return answer.status === 200; }, 30_000, 'the current service to answer');
-  track(box);
-  assert.ok(gone(old.pid), 'the older service was stopped');
+  assert.ok(ended(old), 'the older service was stopped');
   const toOld = seenBy(seen, 'old');
   assert.ok(toOld.length >= 1 && toOld.every((r) => ['/agent/listener', '/health'].includes(r.url) && !r.auth && r.body === 0), JSON.stringify(toOld));
   const recorded = starts(box);
@@ -803,11 +790,11 @@ test('an older service the plugins cannot replace: no token and no memory data a
     } finally {
       Object.assign(process.env, saved);
     }
-    assert.equal(gone(old.pid), false, 'not stopped by the plugins');
+    assert.equal(ended(old), false, 'not stopped by the plugins');
     const toOld = seenBy(seen, 'old');
     assert.ok(toOld.length >= 1 && toOld.every((r) => ['/agent/listener', '/health'].includes(r.url) && !r.auth && r.body === 0), JSON.stringify(toOld));
-    killTree(old.pid);
-    await waitFor(() => gone(old.pid), 5000, 'the older service to stop');
+    killTree(old);
+    await waitFor(() => ended(old), 5000, 'the older service to stop');
     fs.rmSync(path.join(box.home, '.quotemem', 'service.lock'), { force: true });
   }
 });
@@ -827,28 +814,45 @@ test('a changed host name does not make the local service foreign', async () => 
   assert.equal(auto.serviceState({ HOME: box.home, USERPROFILE: box.home }).running, true);
   const stop = await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
   assert.equal(stop.stopped, true, stop.message);
-  assert.ok(gone(service.pid));
+  assert.ok(ended(service));
   // A dead instance recorded under the old name is replaced, not kept for hours.
   fs.writeFileSync(lockFile, JSON.stringify({ host: 'old-name.local', boot: bootTime(), pid: service.pid, startedAt: Date.now() - 10 * 60_000, nonce: 'nH2', url: settings.url }), { mode: 0o600 });
   auto.resetAutostartMemo();
   assert.equal(auto.ensureService(settings, { env }).state, 'started');
   await waitFor(() => starts(box).length === 2, LAUNCH_MS, 'the new start');
-  track(box);
   await auto.stopService({ HOME: box.home, USERPROFILE: box.home });
 });
 
-test('a start that lost its lock, or could not record itself, stops the process it started', async () => {
+test('Windows: the service is stopped with what it started, in one step that reads it first; another program with the pid is left', { skip: !windows && 'Windows only (POSIX stops the process group)' }, async () => {
+  // A stand-in service (`… quotemem serve`) that starts a process of its own.
+  const kidFile = path.join(root, 'tree-kid.pid');
+  const script = `const k = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', ${JSON.stringify(mark)}, 'kid'], { stdio: 'ignore', windowsHide: true }); require('node:fs').writeFileSync(${JSON.stringify(kidFile)}, String(k.pid)); setInterval(() => {}, 1000);`;
+  const service = held(spawn(process.execPath, ['-e', script, 'quotemem', 'serve'], { stdio: 'ignore', windowsHide: true }));
+  await waitFor(() => fs.existsSync(kidFile) && Number(fs.readFileSync(kidFile, 'utf8')) > 0, 10_000, 'the service to start its process');
+  const kid = Number(fs.readFileSync(kidFile, 'utf8'));
+  const other = held(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'an', 'editor'], { stdio: 'ignore', windowsHide: true }));
+  assert.equal(auto.stopServiceTree(other.pid), 'other');
+  await sleep(500);
+  assert.equal(ended(other), false, 'a program that is not the service runs on');
+  assert.equal(auto.stopServiceTree(service.pid), 'stopped');
+  await waitFor(() => ended(service), 5000, 'the service to stop');
+  await waitFor(() => ownProcesses(mark, { pids: [kid] }).length === 0, 10_000, 'the process it started to stop');
+  assert.equal(ended(other), false, 'the other program still runs');
+  stopChild(other);
+});
+
+test('a start that lost its lock, or could not record itself, stops the process it started, and only that one', async () => {
   const box = sandbox();
   const port = await freePort();
   const env = envOf(box, port);
   const settings = resolveSettings({}, env, {});
   const dir = path.join(box.home, '.quotemem');
   const lockFile = path.join(dir, 'service.lock');
-  const children = [];
-  const sleeper = () => {
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore', windowsHide: true });
-    started.add(child.pid);
-    children.push(child);
+  const sleepers = [];
+  // A stand-in for what the start ran: its command line is a service's (`… quotemem serve`).
+  const sleeper = (words = ['quotemem', 'serve']) => {
+    const child = held(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', ...words], { detached: true, stdio: 'ignore', windowsHide: true }));
+    sleepers.push(child);
     return child;
   };
   // Another starter took the lock while this one spawned: this one's process is stopped, the record kept.
@@ -856,8 +860,17 @@ test('a start that lost its lock, or could not record itself, stops the process 
   auto.resetAutostartMemo();
   const lost = auto.ensureService(settings, { env, spawnFn: () => { const c = sleeper(); fs.writeFileSync(lockFile, JSON.stringify(taken)); return c; } });
   assert.equal(lost.state, 'starting');
-  await waitFor(() => gone(children[0].pid), 3000, 'the extra process to stop');
+  await waitFor(() => ended(sleepers[0]), 3000, 'the extra process to stop');
   assert.equal(JSON.parse(fs.readFileSync(lockFile, 'utf8')).nonce, 'theirs');
+  fs.unlinkSync(lockFile);
+  // What the start ran had exited at once, and Windows gave its pid to another
+  // program before the start was stopped: that program is not the service, so it runs on.
+  auto.resetAutostartMemo();
+  const reused = auto.ensureService(settings, { env, spawnFn: () => { const c = sleeper(['an', 'editor']); fs.writeFileSync(lockFile, JSON.stringify(taken)); return c; } });
+  assert.equal(reused.state, 'starting');
+  await sleep(1000);
+  assert.equal(ended(sleepers[1]), false, 'a program that took the pid is not stopped');
+  stopChild(sleepers[1]);
   fs.unlinkSync(lockFile);
   // The record cannot be written: the started process is stopped too.
   // (POSIX: Windows does not make a folder unwritable by its mode.)
@@ -870,7 +883,7 @@ test('a start that lost its lock, or could not record itself, stops the process 
     fs.chmodSync(dir, 0o700);
   }
   assert.equal(failed.state, 'failed');
-  await waitFor(() => gone(children[1].pid), 3000, 'the unrecorded process to stop');
+  await waitFor(() => ended(sleepers[2]), 3000, 'the unrecorded process to stop');
 });
 
 test('setup: Enter for the embedding key writes the chat key; a key shows as * on stderr when only stdin is a terminal', async () => {

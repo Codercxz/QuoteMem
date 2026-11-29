@@ -28,7 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { HookMemory, fileSink, forgetWaitWithin, homeDir, makeLog, resolveSettings, settleLaunches, sha16 } from './core/index.mjs';
+import { HookMemory, fileSink, forgetWaitWithin, homeDir, makeLog, processStartedAt, resolveSettings, settleLaunches, sha16 } from './core/index.mjs';
 
 const HOST = 'codex';
 const MAX_STDIN_BYTES = 16 * 1024 * 1024;
@@ -243,8 +243,9 @@ async function main() {
   if (argv[0] === 'notify') input = parse(argv.at(-1) ?? '');
   else if (argv[0] !== 'flush') input = parse(await readStdin());
   const event = eventOf(argv, input);
-  const started = Date.now();
-  const guard = setTimeout(() => process.exit(0), GUARD_MS[event] ?? 2500);
+  // Counted from this process's start, as Codex counts its timeout.
+  const started = processStartedAt();
+  const guard = setTimeout(() => process.exit(0), Math.max(0, started + (GUARD_MS[event] ?? 2500) - Date.now()));
   guard.unref();
   let out = '';
   try {

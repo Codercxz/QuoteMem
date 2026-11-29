@@ -649,20 +649,23 @@ export class HookMemory {
   // long as any forget is queued; only a queue with none lets it through.
   // Only the local queue is read; a queue that cannot be read holds nothing.
   async forgetHeld() {
-    const pending = (since = 0) => {
+    const newest = () => {
       try {
-        return this.queue.forgetPending(since);
+        return this.queue.newestPendingForget();
       } catch {
-        return false;
+        return null;
       }
     };
     const end = Date.now() + this.forgetWaitMs;
     let flushed = false;
     for (;;) {
-      if (!pending()) return false;
-      // One queued for a while (a busy service holds it behind earlier
-      // batches): no wait, but no recall either.
-      const old = !pending(Date.now() - FORGET_HOLD_MS);
+      // One reading answers both questions below, so a forget that ends
+      // meanwhile is never taken as one still queued.
+      const queuedAt = newest();
+      if (queuedAt === null) return false;
+      // Every one queued for a while (a busy service holds them behind
+      // earlier batches): no wait, but no recall either.
+      const old = queuedAt < Date.now() - FORGET_HOLD_MS;
       if (old || Date.now() >= end) {
         this.log.debug(old ? 'recall held back: a forget queued earlier is still waiting' : 'recall held back: a forget is still running');
         if (!flushed) this.flush();
@@ -1299,7 +1302,9 @@ export class HookMemory {
         this.flush();
         flushed = true;
       }
-      if (Date.now() - started > 1000 && !this.queue.flusherRunning()) break;
+      // No flusher runs or is on its way after 1 s (another process's start
+      // failed, say): nothing will store the batch in time.
+      if (Date.now() - started > 1000 && !this.queue.flusherRunning() && !this.queue.flusherStarting()) break;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   }

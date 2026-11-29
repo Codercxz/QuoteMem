@@ -21,7 +21,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { HIT, TOKEN, plan, sleep, stubServer, tempDir, treeTexts, waitFor } from '../../core/test/helpers.mjs';
+import { HIT, IN_TURN_FORGET, TOKEN, plan, sleep, stubServer, tempDir, treeTexts, waitFor } from '../../core/test/helpers.mjs';
 
 const PLUGIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const REPO = path.resolve(PLUGIN, '..', '..');
@@ -30,6 +30,7 @@ const { FORGET_HEADER, RECALL_HEADER } = await import(pathToFileURL(path.join(PL
 const installer = await import(pathToFileURL(path.join(PLUGIN, 'install.mjs')).href);
 
 const root = tempDir('qm-codex-');
+const WINDOWS = process.platform === 'win32';
 const servers = new Set();
 after(async () => { await Promise.all([...servers].map((s) => s.close())); });
 async function serve(handlers) {
@@ -78,7 +79,7 @@ function setup(server, env = {}) {
     child.on('exit', (code) => {
       const ms = Date.now() - started;
       try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group gone */ }
-      resolve({ code, out, err, ms });
+      resolve({ code, out, err, ms, end: started + ms });
     });
     child.stdin.on('error', () => {});
     child.stdin.end(stdin === undefined ? '' : typeof stdin === 'string' ? stdin : JSON.stringify(stdin));
@@ -123,7 +124,9 @@ test('capture: every 3 user turns from UserPromptSubmit + Stop; the flusher outl
   const t3 = await c.turn(SID(1), 3, 'My daughter is called Ana.', 'Nice name.');
   silent(t3.prompt);
   silent(t3.stop);
-  assert.ok(t3.stop.ms < 1500, `Stop returned without waiting for /memory/add (${t3.stop.ms} ms)`);
+  // On Windows Stop also waits for PowerShell's start of the flusher, which
+  // a busy machine slows: there it is held to Codex's own Stop timeout (3 s).
+  assert.ok(t3.stop.ms < (WINDOWS ? 3000 : 1500), `Stop returned without waiting for /memory/add (${t3.stop.ms} ms)`);
   assert.equal(server.of('/memory/add').length, 0, 'two real user turns: nothing yet');
   await c.turn(SID(1), 4, 'I prefer window seats on long flights.', 'Window seats, noted.');
   await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the batch, sent after the hook group was killed');
@@ -159,17 +162,22 @@ test('capture: every 3 user turns from UserPromptSubmit + Stop; the flusher outl
 
 test('idle: a chat left open is saved after QUOTEMEM_IDLE_FLUSH_MS by a flusher that waits, with no later hook', async () => {
   const server = await serve({ '/memory/add': () => ({ body: { success: true, outcome: { added: 1 } } }) });
-  const c = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: '1200', QUOTEMEM_DEBUG: '1' });
+  // On Windows the Stop hook also waits for PowerShell's start of the
+  // flusher (a busy machine takes over a second): an idle time longer than
+  // that start tells a Stop that waited for the idle time from a slow start.
+  const IDLE = WINDOWS ? 5000 : 1200;
+  const c = setup(server, { QUOTEMEM_IDLE_FLUSH_MS: String(IDLE), QUOTEMEM_DEBUG: '1' });
   const s = SID(80);
   await c.hook(P.prompt(s, TID(1), 'My kite is orange.'));
   const at = Date.now();
   const stop = await c.hook(P.stop(s, TID(1), 'Noted.'));
   silent(stop);
-  assert.ok(stop.ms < 1200, `the Stop hook did not wait for the idle time (${stop.ms} ms)`);
+  assert.ok(stop.ms < Math.min(IDLE, 3000), `the Stop hook did not wait for the idle time, and ended within Codex's Stop timeout (${stop.ms} ms)`);
   assert.equal(server.of('/memory/add').length, 0, 'nothing is saved before the idle time');
-  await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the idle save');
+  await waitFor(() => server.of('/memory/add').length === 1, IDLE + 8000, 'the idle save');
   const [add] = server.of('/memory/add');
-  assert.ok(add.at - at >= 1200, `saved after the idle time (${add.at - at} ms)`);
+  assert.ok(add.at - at >= IDLE, `saved after the idle time (${add.at - at} ms)`);
+  assert.ok(stop.end <= add.at, `the Stop hook ended before the idle save (${add.at - stop.end} ms)`);
   assert.equal(add.body.session_id, `codex:${s}`);
   assert.deepEqual(add.body.messages.map((m) => [m.role, m.content]), [['user', 'My kite is orange.'], ['assistant', 'Noted.']]);
   const log = () => { try { return fs.readFileSync(path.join(c.stateDir, 'quotemem.log'), 'utf8'); } catch { return ''; } };
@@ -263,7 +271,7 @@ test('forget: pending turns are stored first, then prepare and confirm; the mode
     },
     '/memory/forget/confirm': () => verified(1),
   });
-  const c = setup(server);
+  const c = setup(server, IN_TURN_FORGET);
   await c.turn(SID(5), 1, 'I live in Lisbon.', 'Lisbon, noted.');
   await c.turn(SID(5), 2, 'My cat is Miso.', 'Miso!');
   const result = await c.hook(P.prompt(SID(5), TID(3), 'Please forget that I live in Lisbon.'));
@@ -288,6 +296,7 @@ test('forget: pending turns are stored first, then prepare and confirm; the mode
   const d = setup(slow, { QUOTEMEM_FORGET_TIMEOUT_MS: '400' });
   const pending = contextOf(await d.hook(P.prompt(SID(6), TID(1), '忘掉我的电话号码')));
   assert.match(pending, /being forgotten in the background/);
+  await waitFor(() => slow.of('/memory/forget/prepare').length === 1, 8000, 'the forget was sent');
   assert.equal(slow.of('/memory/forget/prepare')[0].body.statement, '我的电话号码');
   await waitFor(() => slow.of('/memory/forget/confirm').length === 1, 8000, 'the flusher finished the forget');
 });

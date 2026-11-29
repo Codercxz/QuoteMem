@@ -26,7 +26,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { HookMemory, RecallBreaker, cursorCliVersion, cursorPromptContext, fileSink, fitContext, flag, forgetWaitWithin, homeDir, lastAssistantReply, makeLog, readJson, resolveSettings, searchRecall, settleLaunches, sha16, turnReply, withLock, writeFileAtomic } from './core/index.mjs';
+import { HookMemory, RecallBreaker, cursorCliVersion, cursorPromptContext, fileSink, fitContext, flag, forgetWaitWithin, homeDir, lastAssistantReply, makeLog, processStartedAt, readJson, resolveSettings, searchRecall, settleLaunches, sha16, turnReply, withLock, writeFileAtomic } from './core/index.mjs';
 import { hostEnv, markNative } from './env.mjs';
 import { HOSTS, fallback, hostOf, normalize, render } from './hosts.mjs';
 
@@ -726,7 +726,8 @@ async function main() {
     process.exit(0);
   }
   let answered = false;
-  const started = Date.now();
+  // Counted from this process's start, as the host counts its timeout.
+  const started = processStartedAt();
   // The answer first; then the work that need not hold it up (the other
   // chats' turns, the background sender's start, which on Windows waits for
   // PowerShell), within the host's timeout for this hook.
@@ -740,7 +741,7 @@ async function main() {
   };
   let input = null;
   const carryOn = () => answer(fallback(host, event, input));
-  let watchdog = setTimeout(carryOn, budgetMs(process.env, host));
+  let watchdog = setTimeout(carryOn, Math.max(0, started + budgetMs(process.env, host) - Date.now()));
   try {
     input = parse(await readStdin());
     // The timeout the hooks file gives this hook, when it names one: the

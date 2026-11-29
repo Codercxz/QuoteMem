@@ -1,6 +1,7 @@
 // Shared helpers for the core tests (no tests here). A stub HTTP server plays
 // QuoteMem; every route answers through a handler and the server records the
 // requests and the most requests it had in flight at once.
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -9,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const CORE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const { listenerProof, plainAddress } = await import(pathToFileURL(path.join(CORE, 'listener.mjs')).href);
+const { powershellEnv, powershellPath } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
 
 // No test starts a real memory service: settings resolved from this process's
 // environment (and every child that inherits it) keep autostart off. The
@@ -58,6 +60,95 @@ export const WINDOWS_ENV = process.platform === 'win32'
   : {};
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The forget wait of a turn whose forget outcome a test reads in that turn.
+// A prompt that asks to forget waits for the background sender, which on
+// Windows starts through PowerShell: a loaded machine can take a second or
+// two of the wait for that start (the wait gets back at most 1 s of it), so
+// there the test gives the turn the longest wait the setting allows. The
+// outcome is the same; it comes later. Elsewhere the default wait is used.
+export const IN_TURN_FORGET_MS = process.platform === 'win32' ? 2500 : null;
+export const IN_TURN_FORGET = IN_TURN_FORGET_MS === null ? {} : { QUOTEMEM_FORGET_TIMEOUT_MS: String(IN_TURN_FORGET_MS) };
+
+// Processes a test file started and may leave running: found by who they
+// are, never by a pid kept from earlier. Windows gives a stopped process's
+// pid to the next process it starts, often within seconds, and Node's
+// process.kill(pid) there ends whatever holds the pid now (exit code 1, no
+// output): another test file's hook, flusher or the whole file. A pid is
+// safe to stop only while this process holds the process (a ChildProcess
+// that has not exited), or once its process shows it is the one meant.
+const OWN_SCRIPT = [
+  "$ms = @($env:QM_TEST_MARK.Split([char]10) | Where-Object { $_ })",
+  '$ids = @()',
+  "if ($env:QM_TEST_PIDS) { $ids = @($env:QM_TEST_PIDS.Split(',') | ForEach-Object { [int]$_ }) }",
+  '$t = $null',
+  'if ($env:QM_TEST_BEFORE) { $t = [DateTimeOffset]::FromUnixTimeMilliseconds([long]$env:QM_TEST_BEFORE).LocalDateTime }',
+  "$stop = $env:QM_TEST_STOP -eq '1'",
+  "$tree = $env:QM_TEST_TREE -eq '1'",
+  '$self = [int]$env:QM_TEST_SELF',
+  'function Has($line) { foreach ($m in $ms) { if ($line.IndexOf($m, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }; return $false }',
+  'Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 30 | Where-Object { $_.ProcessId -ne $PID -and $_.ProcessId -ne $self -and $_.CommandLine -and (Has $_.CommandLine) -and ($ids.Count -eq 0 -or $ids -contains [int]$_.ProcessId) -and ($null -eq $t -or $_.CreationDate -le $t) } | ForEach-Object { if ($stop -and $tree) { $null = & taskkill.exe /PID $_.ProcessId /T /F 2>&1 } elseif ($stop) { $null = Invoke-CimMethod -InputObject $_ -MethodName Terminate -ErrorAction SilentlyContinue }; [string]$_.ProcessId }',
+].join('; ');
+
+function own(marker, { pids = null, before = null, stop = false, tree = false } = {}) {
+  const markers = [marker].flat().filter(Boolean);
+  if (markers.length === 0) throw new Error('a marker is needed');
+  const wanted = pids === null ? null : pids.filter((pid) => Number.isInteger(pid) && pid > 0);
+  if (wanted !== null && wanted.length === 0) return [];
+  if (process.platform === 'win32') {
+    const env = {
+      ...powershellEnv(process.env), QM_TEST_MARK: markers.join('\n'), QM_TEST_STOP: stop ? '1' : '0', QM_TEST_TREE: tree ? '1' : '0', QM_TEST_SELF: String(process.pid),
+      ...(wanted ? { QM_TEST_PIDS: wanted.join(',') } : {}), ...(Number.isFinite(before) ? { QM_TEST_BEFORE: String(Math.round(before)) } : {}),
+    };
+    const run = spawnSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', OWN_SCRIPT], { env, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+    if (run.status !== 0) throw new Error(`could not list processes (${run.error?.code ?? run.status}): ${run.stderr}`);
+    return run.stdout.split(/\r?\n/).map((line) => Number.parseInt(line, 10)).filter(Number.isInteger);
+  }
+  // POSIX keeps a pid for long before it is given again; the command line decides.
+  const run = spawnSync('ps', ['-ww', '-eo', 'pid=,args='], { encoding: 'utf8', timeout: 20_000 });
+  if (run.status !== 0) throw new Error(`could not list processes (${run.error?.code ?? run.status})`);
+  const out = [];
+  for (const line of run.stdout.split('\n')) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (pid === process.pid || pid === run.pid || !markers.some((m) => match[2].includes(m)) || (wanted && !wanted.includes(pid))) continue;
+    if (stop && tree) try { process.kill(-pid, 'SIGKILL'); } catch { /* not a group leader */ }
+    if (stop) try { process.kill(pid, 'SIGKILL'); } catch { if (!tree) continue; }
+    out.push(pid);
+  }
+  return out;
+}
+
+/**
+ * The pids of this user's processes whose command line holds `marker` (a
+ * test file's own temp folder name, or a word only its programs carry; an
+ * array: any of them). `pids`: only these; `before` (Windows, ms since the
+ * epoch): only those started by then, so a pid that a later process took is
+ * not counted.
+ * @returns {number[]}
+ */
+export const ownProcesses = (marker, options = {}) => own(marker, { ...options, stop: false });
+
+/** Stop the processes ownProcesses finds (each one alone, or with `tree` its tree too); their pids. */
+export const stopOwn = (marker, options = {}) => own(marker, { ...options, stop: true });
+
+/** Whether a ChildProcess of this process has ended: by its handle, so a reused pid cannot answer. */
+export function ended(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return true;
+  try {
+    // Until Node has seen it exit it holds the process, so the pid is still its own.
+    process.kill(child.pid, 0);
+    return false;
+  } catch (error) {
+    return error?.code !== 'EPERM';
+  }
+}
+
+/** Stop a ChildProcess of this process if it still runs (by its handle). */
+export function stopChild(child, signal = 'SIGKILL') {
+  if (!ended(child)) try { child.kill(signal); } catch { /* gone */ }
+}
 
 export async function waitFor(check, ms = 5000, what = 'condition') {
   const end = Date.now() + ms;

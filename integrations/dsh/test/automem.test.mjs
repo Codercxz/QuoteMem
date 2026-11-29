@@ -18,7 +18,7 @@ import path from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { forgetTargetRefusal, listenerCheck } from '../../core/test/helpers.mjs';
+import { IN_TURN_FORGET_MS, forgetTargetRefusal, listenerCheck } from '../../core/test/helpers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const TOKEN = 'qm-test-token-7c1e9a';
@@ -708,7 +708,8 @@ test('silent forget: earlier turns stored first, then prepare and confirm, then 
   });
   const ctx = fakeCtx(root);
   const stateDir = newState();
-  start(ctx, server.url, { stateDir });
+  // A forget whose outcome the turn reads (helpers IN_TURN_FORGET_MS).
+  start(ctx, server.url, { stateDir, ...(IN_TURN_FORGET_MS === null ? {} : { forgetTimeoutMs: IN_TURN_FORGET_MS }) });
   const sess = session('S-forget');
   await turn(ctx, sess, 1, 'I live in Lisbon.', 'Lisbon, noted.');
   await turn(ctx, sess, 2, 'I am allergic to peanuts.', 'Noted.');
