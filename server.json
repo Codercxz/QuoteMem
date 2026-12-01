@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.edsml-jz2321/quotemem",
+  "name": "io.github.QuoteMem/quotemem",
   "title": "QuoteMem",
   "description": "Auditable long-term memory for agents: source quotes, versioned updates and confirmed forgetting.",
   "repository": {
-    "url": "https://github.com/edsml-jz2321/QuoteMem",
+    "url": "https://github.com/QuoteMem/QuoteMem",
     "source": "github"
   },
-  "version": "0.3.4",
-  "websiteUrl": "https://github.com/edsml-jz2321/QuoteMem#readme",
+  "version": "0.3.5",
+  "websiteUrl": "https://github.com/QuoteMem/QuoteMem#readme",
   "icons": [
     {
-      "src": "https://raw.githubusercontent.com/edsml-jz2321/QuoteMem/main/docs/images/icon.svg",
+      "src": "https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/icon.svg",
       "mimeType": "image/svg+xml",
       "sizes": ["any"]
     }
@@ -21,7 +21,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "quotemem",
-      "version": "0.3.4",
+      "version": "0.3.5",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

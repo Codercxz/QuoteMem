@@ -24,7 +24,7 @@ pip install "quotemem>=0.3"   # or install it, then run `quotemem serve`
 Or install from a clone:
 
 ```bash
-git clone https://github.com/edsml-jz2321/QuoteMem.git
+git clone https://github.com/QuoteMem/QuoteMem.git
 cd QuoteMem
 uv sync                  # core service
 uv sync --extra bench    # also the benchmark tools (pyarrow, tiktoken)

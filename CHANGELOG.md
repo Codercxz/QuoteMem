@@ -2,6 +2,13 @@
 
 All notable changes to QuoteMem are listed here. Dates are UTC.
 
+## 0.3.5 - 2026-12-01
+
+- **QuoteMem moved to github.com/QuoteMem/QuoteMem.** The old address
+  redirects there. Links, the plugin marketplace command and the package
+  metadata point to the new address, and the official MCP Registry now
+  lists the server as `io.github.QuoteMem/quotemem`.
+
 ## 0.3.4 - 2026-12-01
 
 - **On Windows, a lock left by a plugin process that ended is freed
@@ -387,8 +394,7 @@ All notable changes to QuoteMem are listed here. Dates are UTC.
   takes the option's name, such as `standard` or `fast`.
 - **Python 3.13 and 3.14.** The memory service runs on Python 3.12, 3.13 and
   3.14, and CI tests all three.
-- **Official MCP Registry.** QuoteMem is listed in the official MCP Registry
-  as `io.github.edsml-jz2321/quotemem`.
+- **Official MCP Registry.** QuoteMem is listed in the official MCP Registry.
 - **Releases start from a version change on `main`.** When a commit on `main`
   sets a new version and passes CI, the tag `vX.Y.Z` is created and the
   release workflow publishes that version. The release workflow validates

@@ -241,7 +241,7 @@ test('install: print-only tools, an unknown tool, and invalid JSON in a config f
   const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home };
   const cwd = path.join(home, 'project');
   const expected = {
-    'claude-code': /claude plugin marketplace add edsml-jz2321\/QuoteMem[\s\S]*claude plugin install quotemem@quotemem/,
+    'claude-code': /claude plugin marketplace add QuoteMem\/QuoteMem[\s\S]*claude plugin install quotemem@quotemem/,
     dsh: /needs Node 24 and pnpm[\s\S]*dsh plugin --profile quotemem add quotemem\n[\s\S]*dsh --profile quotemem/,
     gemini: /gemini extensions install ".*integrations[\\/]gemini-cli"/,
     openclaw: /openclaw plugins install ".*integrations[\\/]openclaw"/,

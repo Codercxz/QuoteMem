@@ -35,7 +35,7 @@ clients of a QuoteMem service that you run yourself.
   once (it asks for the models, keys, thinking and review), and [uv](https://docs.astral.sh/uv/).
   The plugin then starts the service by itself when it is first needed, and
   reads its token from the service's data folder; see
-  [Use with your agents](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/agents.md). A service you
+  [Use with your agents](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md). A service you
   start yourself, or one on another computer, works too.
 
 ## Install
@@ -43,20 +43,20 @@ clients of a QuoteMem service that you run yourself.
 From your shell:
 
 ```console
-claude plugin marketplace add edsml-jz2321/QuoteMem --sparse .claude-plugin integrations
+claude plugin marketplace add QuoteMem/QuoteMem --sparse .claude-plugin integrations
 claude plugin install quotemem@quotemem
 ```
 
 Or inside a Claude Code session:
 
 ```text
-/plugin marketplace add edsml-jz2321/QuoteMem
+/plugin marketplace add QuoteMem/QuoteMem
 /plugin install quotemem@quotemem
 /reload-plugins
 ```
 
 Claude Code 2.1.275 or later can do it in one step:
-`/plugin install quotemem --marketplace edsml-jz2321/QuoteMem`.
+`/plugin install quotemem --marketplace QuoteMem/QuoteMem`.
 
 When the plugin is enabled, Claude Code asks for three optional values:
 

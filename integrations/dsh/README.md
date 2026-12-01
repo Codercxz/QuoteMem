@@ -47,7 +47,7 @@ DSH itself requires Node 24. The bundle needs DSH 0.1.2-rc.1 or later
 prerequisite. If a DSH version lacks an optional API the automatic layer uses,
 the plugin skips that part, with one warning where it can detect the gap; the
 MCP tools keep working. The service is the Python package `quotemem`
-([what it needs](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/service.md#install)); `uvx` from [uv](https://docs.astral.sh/uv/) 0.11.21 or
+([what it needs](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#install)); `uvx` from [uv](https://docs.astral.sh/uv/) 0.11.21 or
 later runs it without a separate install. The plugin is tested
 against a stub service and a simulated DSH context
 (`node --test integrations/dsh/test/*.test.mjs`; the shell expands the glob), and was tried in a real DSH 0.2.2-rc.5.
@@ -60,7 +60,7 @@ Or install it from a packed tarball of a clone (`npm pack` in the clone's root
 writes `quotemem-<version>.tgz`):
 
 ```console
-dsh plugin --profile quotemem add file:/path/to/quotemem-0.3.4.tgz
+dsh plugin --profile quotemem add file:/path/to/quotemem-0.3.5.tgz
 ```
 
 ### 1. Set up the memory service, once
@@ -97,7 +97,7 @@ and point `QUOTEMEM_DATA_DIR` in `~/.quotemem/service.env` at the new
 directory (with `npx quotemem setup --review full`).
 
 From then on the plugin starts the service by itself
-(`uvx --from quotemem==0.3.4 quotemem serve`, on 127.0.0.1:8765) when DSH
+(`uvx --from quotemem==0.3.5 quotemem serve`, on 127.0.0.1:8765) when DSH
 first needs memory, so [uv](https://docs.astral.sh/uv/) must be installed.
 The service keeps its data in `~/.local/share/quotemem` (a
 `QUOTEMEM_DATA_DIR` line in `~/.quotemem/service.env` moves it), and creates
@@ -410,7 +410,7 @@ To keep DSH's state out of your home directory, set `DSH_HOME` and
 `DSH_AGENTS_HOME` to private folders and disable telemetry with
 `DSH_TELEMETRY_DISABLED=1` before these commands. On the day a version is
 published, DSH's pnpm may refuse it as too new; pin it, for example
-`dsh plugin --profile quotemem add quotemem@0.3.4`.
+`dsh plugin --profile quotemem add quotemem@0.3.5`.
 
 ## Other MCP clients
 
@@ -438,4 +438,4 @@ itself, so the token stays out of the client's config file.
 
 ## License
 
-MIT, see [LICENSE](https://github.com/edsml-jz2321/QuoteMem/blob/main/integrations/dsh/LICENSE).
+MIT, see [LICENSE](https://github.com/QuoteMem/QuoteMem/blob/main/integrations/dsh/LICENSE).

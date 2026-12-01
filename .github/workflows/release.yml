@@ -433,15 +433,15 @@ jobs:
           fi
 
   publish-mcp-registry:
-    # The official MCP Registry lists server.json as io.github.edsml-jz2321/quotemem.
+    # The official MCP Registry lists server.json as io.github.QuoteMem/quotemem.
     # It accepts a version only when registry.npmjs.org serves the npm package
     # of that version with `mcpName` equal to the server name, so this job runs
     # after publish-npm and first waits until npm serves the version, which can
     # take several minutes. `mcp-publisher login github-oidc` gives this
-    # repository's owner the io.github.edsml-jz2321/ namespace; no token is
-    # stored. The registry refuses a version it already lists, so a version that
-    # is listed is skipped and a rerun succeeds. github-release does not wait
-    # for this job.
+    # repository's owner, the QuoteMem organization, the io.github.QuoteMem/
+    # namespace; no token is stored. The registry refuses a version it already
+    # lists, so a version that is listed is skipped and a rerun succeeds.
+    # github-release does not wait for this job.
     needs: [build, publish-npm]
     runs-on: ubuntu-latest
     timeout-minutes: 45

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 
 export const SCHEMA = 'https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json';
-export const SERVER_NAME = 'io.github.edsml-jz2321/quotemem';
+export const SERVER_NAME = 'io.github.QuoteMem/quotemem';
 
 /** The sources of the MCP server that `npx quotemem mcp` runs: its environment is read here. */
 export function serverSources() {

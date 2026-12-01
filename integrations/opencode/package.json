@@ -1,6 +1,6 @@
 {
   "name": "quotemem-opencode",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "private": true,
   "description": "QuoteMem automatic memory for OpenCode: silent capture, recall and forget.",
   "type": "module",
@@ -28,7 +28,7 @@
   "author": "Quei",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/edsml-jz2321/QuoteMem.git",
+    "url": "git+https://github.com/QuoteMem/QuoteMem.git",
     "directory": "integrations/opencode"
   },
   "keywords": [

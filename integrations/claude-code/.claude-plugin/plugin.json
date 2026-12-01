@@ -1,13 +1,13 @@
 {
   "name": "quotemem",
   "displayName": "QuoteMem",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "Auditable long-term memory: saves the conversation every few turns, recalls memories with their source quotes when you ask about the past, and forgets on request, all without extra steps.",
   "author": {
     "name": "Quei"
   },
-  "homepage": "https://github.com/edsml-jz2321/QuoteMem#readme",
-  "repository": "https://github.com/edsml-jz2321/QuoteMem",
+  "homepage": "https://github.com/QuoteMem/QuoteMem#readme",
+  "repository": "https://github.com/QuoteMem/QuoteMem",
   "license": "MIT",
   "keywords": ["memory", "long-term-memory", "agent-memory", "mcp"],
   "userConfig": {

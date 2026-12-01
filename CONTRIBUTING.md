@@ -7,7 +7,7 @@ Thank you for your help. Open an issue to discuss a larger change before you sta
 You need Python 3.12 or newer, [uv](https://docs.astral.sh/uv/) and Node.js 20.3 or newer.
 
 ```bash
-git clone https://github.com/edsml-jz2321/QuoteMem.git
+git clone https://github.com/QuoteMem/QuoteMem.git
 cd QuoteMem
 uv venv .venv
 uv pip install --constraints .github/ci/constraints.txt --editable ".[dev,bench]"

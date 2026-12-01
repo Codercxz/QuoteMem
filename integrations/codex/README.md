@@ -50,7 +50,7 @@ so they share one memory.
 ### As a Codex plugin (recommended)
 
 ```console
-codex plugin marketplace add edsml-jz2321/QuoteMem --sparse .agents --sparse integrations/codex
+codex plugin marketplace add QuoteMem/QuoteMem --sparse .agents --sparse integrations/codex
 codex plugin add quotemem@quotemem
 ```
 

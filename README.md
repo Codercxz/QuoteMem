@@ -1,6 +1,6 @@
 # QuoteMem
 
-[![npm](https://img.shields.io/npm/v/quotemem)](https://www.npmjs.com/package/quotemem) [![PyPI](https://img.shields.io/pypi/v/quotemem)](https://pypi.org/project/quotemem/) [![CI](https://github.com/edsml-jz2321/QuoteMem/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/edsml-jz2321/QuoteMem/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/quotemem)](https://www.npmjs.com/package/quotemem) [![PyPI](https://img.shields.io/pypi/v/quotemem)](https://pypi.org/project/quotemem/) [![CI](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/QuoteMem/QuoteMem/actions/workflows/ci.yml)
 
 QuoteMem is a long-term memory service for AI agents that keeps the exact words behind every memory.
 
@@ -13,7 +13,7 @@ QuoteMem is a long-term memory service for AI agents that keeps the exact words 
   that the forget removes are withheld. A tombstone of the fact is kept, and
   every later Add is checked against it.
 
-<p align="center"><img src="https://raw.githubusercontent.com/edsml-jz2321/QuoteMem/main/docs/images/how-quotemem-works.svg" width="900" alt="Conversation, extraction with a byte-range quote, review against the nearby memories, memory with versions, then recall with the quote, or forget with a tombstone"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/how-quotemem-works.svg" width="900" alt="Conversation, extraction with a byte-range quote, review against the nearby memories, memory with versions, then recall with the quote, or forget with a tombstone"></p>
 
 To install it, go to the [Quick start](#quick-start). The next section shows
 what happens inside, step by step.
@@ -45,7 +45,7 @@ that later Adds are checked against.
 
 ### One Add, step by step
 
-<p align="center"><img src="https://raw.githubusercontent.com/edsml-jz2321/QuoteMem/main/docs/images/quotemem-one-add.svg" width="900" alt="The six steps of one Add for the message of 20 November: keep the message, a model proposes a fact with a copied quote, the program checks the quote and the date, the program picks the stored memories to compare, the judge answers update, and the Beijing memory becomes past"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/quotemem-one-add.svg" width="900" alt="The six steps of one Add for the message of 20 November: keep the message, a model proposes a fact with a copied quote, the program checks the quote and the date, the program picks the stored memories to compare, the judge answers update, and the Beijing memory becomes past"></p>
 
 Take the message of 20 November, "I moved from Beijing to Shanghai last month."
 
@@ -78,7 +78,7 @@ Take the message of 20 November, "I moved from Beijing to Shanghai last month."
    checked and replayed later.
 5. **The judge reviews.** With the default `standard` review, a fact that may
    repeat, update or correct a stored memory goes to a judge model; local rules
-   review the other facts ([review](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/configuration.md#review)).
+   review the other facts ([review](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md#review)).
    The judge answered `update` for the Beijing memory and `independent` for the
    rest: "The quote states a move from Beijing to Shanghai last month, replacing
    the Beijing residence." When an answer would replace or correct a stored
@@ -92,7 +92,7 @@ Take the message of 20 November, "I moved from Beijing to Shanghai last month."
 
 ### What each kind of message does
 
-<p align="center"><img src="https://raw.githubusercontent.com/edsml-jz2321/QuoteMem/main/docs/images/quotemem-message-kinds.svg" width="900" alt="Six frames: new facts, a repeat, added detail, a correction, an update and an event, each with what the user said and what changed in the store"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/quotemem-message-kinds.svg" width="900" alt="Six frames: new facts, a repeat, added detail, a correction, an update and an event, each with what the user said and what changed in the store"></p>
 
 | The user says | What QuoteMem does |
 |---|---|
@@ -105,7 +105,7 @@ Take the message of 20 November, "I moved from Beijing to Shanghai last month."
 
 ### Forgetting
 
-<p align="center"><img src="https://raw.githubusercontent.com/edsml-jz2321/QuoteMem/main/docs/images/quotemem-forgetting.svg" width="900" alt="Three frames: a forget said in chat, a forget through the API with its prepare and confirm steps, and what happens afterwards"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/QuoteMem/QuoteMem/main/docs/images/quotemem-forgetting.svg" width="900" alt="Three frames: a forget said in chat, a forget through the API with its prepare and confirm steps, and what happens afterwards"></p>
 
 | What happens | What QuoteMem does |
 |---|---|
@@ -131,7 +131,7 @@ against it:
 - In the `agent` Add mode, the user's own statement of the fact in a message
   received and dated after the forget, when it shows no name a forget took,
   is not refused by its tombstone: review judges it as a new fact
-  ([Forgetting](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/forgetting.md)
+  ([Forgetting](https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md)
   lists every condition).
   The plugins send each prompt with the time it was said. Over HTTP, a
   message counts only with a `timestamp`; the MCP add tool sends none.
@@ -205,7 +205,7 @@ with the current code into a new, empty data folder
 (`--from <old dir> --to <new dir>`). That is how a store takes other
 settings or a newer release.
 
-[How QuoteMem works](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/architecture.md)
+[How QuoteMem works](https://github.com/QuoteMem/QuoteMem/blob/main/docs/architecture.md)
 follows a message in nine steps, from the Add to reads and forgets, and
 covers every file, table, read route, forget and rebuild.
 
@@ -265,8 +265,8 @@ defaults to your OS user name.
 
 | Tool | Set it up |
 |---|---|
-| Claude Code | `claude plugin marketplace add edsml-jz2321/QuoteMem --sparse .claude-plugin integrations`, then `claude plugin install quotemem@quotemem` |
-| Codex CLI | `codex plugin marketplace add edsml-jz2321/QuoteMem --sparse .agents --sparse integrations/codex`, then `codex plugin add quotemem@quotemem`, then trust the hooks once with `/hooks` |
+| Claude Code | `claude plugin marketplace add QuoteMem/QuoteMem --sparse .claude-plugin integrations`, then `claude plugin install quotemem@quotemem` |
+| Codex CLI | `codex plugin marketplace add QuoteMem/QuoteMem --sparse .agents --sparse integrations/codex`, then `codex plugin add quotemem@quotemem`, then trust the hooks once with `/hooks` |
 | Cursor | `quotemem install cursor --write`, plus the rule it prints, in each project |
 | OpenCode | `quotemem install opencode` prints the block to merge into `opencode.jsonc` |
 | Gemini CLI | `quotemem install gemini` prints the `gemini extensions install` command |
@@ -280,7 +280,7 @@ The service runs on `127.0.0.1:8765`. To use a port of your own, put
 environment Claude Code, Codex and DSH start in. The service keeps the proxy settings of the tool
 or shell that starts it; if your proxy is only for downloads, add the model
 host to `NO_PROXY` (`.aliyuncs.com` for the default preset). More tools and details:
-[Use with your agents](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/agents.md).
+[Use with your agents](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md).
 
 ## Use it from code
 
@@ -309,25 +309,25 @@ Any MCP client can use the memory tools (search, add, history, forget):
 ```
 
 Without Node: `uvx quotemem serve`, or `pip install "quotemem>=0.3"`, then
-`quotemem serve` ([what it needs](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/service.md#install)).
+`quotemem serve` ([what it needs](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md#install)).
 
 ### Demo
 
-[`examples/demo`](https://github.com/edsml-jz2321/QuoteMem/blob/main/examples/demo/README.md)
+[`examples/demo`](https://github.com/QuoteMem/QuoteMem/blob/main/examples/demo/README.md)
 tells a short story to a running service, for a new user: three facts, a
 move, a forget of the cat's name and an attempt to teach the name again. It
 prints each memory's quote, the review behind the update, the forget's
 receipt and its tombstone. It runs from a clone of the repository:
 
 ```bash
-git clone https://github.com/edsml-jz2321/QuoteMem.git
+git clone https://github.com/QuoteMem/QuoteMem.git
 cd QuoteMem
 quotemem serve &
 node examples/demo/demo.mjs
 ```
 
 Its README shows
-[one run](https://github.com/edsml-jz2321/QuoteMem/blob/main/examples/demo/README.md#one-run).
+[one run](https://github.com/QuoteMem/QuoteMem/blob/main/examples/demo/README.md#one-run).
 
 ## Result
 
@@ -339,27 +339,27 @@ with a link to this repository:
 
 ## Documentation
 
-The [docs](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/README.md) have the full guides:
-[what it does](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/README.md#what-it-does),
-[how it works](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/architecture.md),
-[the service and its routes](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/service.md),
-[configuration and review](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/configuration.md), [forgetting](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/forgetting.md),
-[commands and the memory list](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/cli.md), [agents](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/agents.md),
-[benchmarks](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/benchmarks.md) and [development](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/development.md).
-Changes are in the [changelog](https://github.com/edsml-jz2321/QuoteMem/blob/main/CHANGELOG.md).
+The [docs](https://github.com/QuoteMem/QuoteMem/blob/main/docs/README.md) have the full guides:
+[what it does](https://github.com/QuoteMem/QuoteMem/blob/main/docs/README.md#what-it-does),
+[how it works](https://github.com/QuoteMem/QuoteMem/blob/main/docs/architecture.md),
+[the service and its routes](https://github.com/QuoteMem/QuoteMem/blob/main/docs/service.md),
+[configuration and review](https://github.com/QuoteMem/QuoteMem/blob/main/docs/configuration.md), [forgetting](https://github.com/QuoteMem/QuoteMem/blob/main/docs/forgetting.md),
+[commands and the memory list](https://github.com/QuoteMem/QuoteMem/blob/main/docs/cli.md), [agents](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md),
+[benchmarks](https://github.com/QuoteMem/QuoteMem/blob/main/docs/benchmarks.md) and [development](https://github.com/QuoteMem/QuoteMem/blob/main/docs/development.md).
+Changes are in the [changelog](https://github.com/QuoteMem/QuoteMem/blob/main/CHANGELOG.md).
 
 CI runs ruff, pyright, a service smoke test and a checked build on Python 3.12,
 3.13 and 3.14, and the Node tests (`npm test`, `npm run check`) on Node 20 and 24
-([ci.yml](https://github.com/edsml-jz2321/QuoteMem/blob/main/.github/workflows/ci.yml)).
+([ci.yml](https://github.com/QuoteMem/QuoteMem/blob/main/.github/workflows/ci.yml)).
 On Windows it runs the Node tests on Node 20 and 24 and the service smoke test
 on Python 3.12.
-To send a change, see [CONTRIBUTING.md](https://github.com/edsml-jz2321/QuoteMem/blob/main/CONTRIBUTING.md).
+To send a change, see [CONTRIBUTING.md](https://github.com/QuoteMem/QuoteMem/blob/main/CONTRIBUTING.md).
 Please open a GitHub issue for questions, bug reports and suggestions. Report a
-security issue privately, as [SECURITY.md](https://github.com/edsml-jz2321/QuoteMem/blob/main/SECURITY.md) describes.
+security issue privately, as [SECURITY.md](https://github.com/QuoteMem/QuoteMem/blob/main/SECURITY.md) describes.
 
 ## Licence
 
-QuoteMem is released under the MIT License, see [LICENSE](https://github.com/edsml-jz2321/QuoteMem/blob/main/LICENSE).
+QuoteMem is released under the MIT License, see [LICENSE](https://github.com/QuoteMem/QuoteMem/blob/main/LICENSE).
 The included HeavenBase is MIT-licensed too. Third-party components and the
-licences of the benchmark sources are listed in [NOTICE](https://github.com/edsml-jz2321/QuoteMem/blob/main/NOTICE).
+licences of the benchmark sources are listed in [NOTICE](https://github.com/QuoteMem/QuoteMem/blob/main/NOTICE).
 Benchmark datasets are not redistributed here and keep their own licences.

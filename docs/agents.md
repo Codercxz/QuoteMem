@@ -222,8 +222,8 @@ installed, the first one on `PATH` answers; `npx quotemem` always runs the npm o
 | Agent | Install | Memory |
 |---|---|---|
 | DSH | `dsh plugin --profile quotemem add quotemem` (DSH installs plugins with [pnpm](https://pnpm.io), so `pnpm` must be on `PATH`), then start `dsh --profile quotemem` | seamless |
-| Claude Code | `claude plugin marketplace add edsml-jz2321/QuoteMem --sparse .claude-plugin integrations`, then `claude plugin install quotemem@quotemem` | seamless |
-| Codex CLI | `codex plugin marketplace add edsml-jz2321/QuoteMem --sparse .agents --sparse integrations/codex`, then `codex plugin add quotemem@quotemem`, then trust the hooks once with `/hooks` (without the plugin system: `quotemem install codex --write`) | seamless after the one-time trust |
+| Claude Code | `claude plugin marketplace add QuoteMem/QuoteMem --sparse .claude-plugin integrations`, then `claude plugin install quotemem@quotemem` | seamless |
+| Codex CLI | `codex plugin marketplace add QuoteMem/QuoteMem --sparse .agents --sparse integrations/codex`, then `codex plugin add quotemem@quotemem`, then trust the hooks once with `/hooks` (without the plugin system: `quotemem install codex --write`) | seamless after the one-time trust |
 | OpenCode 1.x, 2.x | `quotemem install opencode` prints the block to merge into `opencode.jsonc` | seamless |
 | Gemini CLI | `quotemem install gemini` prints the `gemini extensions install` command | seamless |
 | Cline (VS Code) | `quotemem install cline --write`, then turn on Enable Hooks | seamless |
@@ -234,7 +234,7 @@ installed, the first one on `PATH` answers; `npx quotemem` always runs the npm o
 | Continue | `quotemem install continue --write` in each project | through the tools: the model saves and searches, guided by a rule |
 | Any other MCP client | command `quotemem-mcp` (stdio) | tools only |
 
-**From a clone** (`git clone https://github.com/edsml-jz2321/QuoteMem.git`),
+**From a clone** (`git clone https://github.com/QuoteMem/QuoteMem.git`),
 run `node integrations/cli/quotemem.mjs install <tool>` in place of
 `quotemem install <tool>`. The files it writes then point at the clone. The
 Claude Code and Codex marketplace commands read this GitHub repository, so

@@ -26,7 +26,7 @@ One plugin directory serves both OpenCode lines:
   once, with [uv](https://docs.astral.sh/uv/) installed. The plugin then
   starts the service by itself when it is first needed and reads its token
   from its data folder (see
-  [Use with your agents](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/agents.md)). A service
+  [Use with your agents](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md)). A service
   you start yourself, or one on another computer, works too.
 - Node 20.3 or later on `PATH`. It runs the MCP server and the background
   sender. Without it, the plugin sends batches from inside OpenCode, and a
@@ -37,7 +37,7 @@ One plugin directory serves both OpenCode lines:
 1. Get the code:
 
    ```console
-   git clone https://github.com/edsml-jz2321/QuoteMem.git
+   git clone https://github.com/QuoteMem/QuoteMem.git
    ```
 
 2. With the service on your computer (`npx quotemem setup`, run once),

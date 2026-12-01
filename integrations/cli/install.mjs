@@ -24,7 +24,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 export const PACKAGE_DIR = path.resolve(here, '..', '..');
 const integration = (...parts) => path.join(PACKAGE_DIR, 'integrations', ...parts);
 const HOOK_RUNNER = integration('hooks', 'quotemem-hook.mjs');
-const REPO = 'edsml-jz2321/QuoteMem';
+const REPO = 'QuoteMem/QuoteMem';
 const OWN_MARK = 'quotemem-hook';
 
 const q = (text) => `"${String(text).replace(/(["\\$`])/g, '\\$1')}"`;

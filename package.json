@@ -1,7 +1,7 @@
 {
   "name": "quotemem",
-  "version": "0.3.4",
-  "mcpName": "io.github.edsml-jz2321/quotemem",
+  "version": "0.3.5",
+  "mcpName": "io.github.QuoteMem/quotemem",
   "description": "Auditable long-term memory for agents: every memory keeps its exact source quote, updates are versioned, and forgetting is confirmed.",
   "main": "integrations/dsh/index.cjs",
   "exports": {
@@ -110,11 +110,11 @@
   "author": "Quei",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/edsml-jz2321/QuoteMem.git"
+    "url": "git+https://github.com/QuoteMem/QuoteMem.git"
   },
-  "homepage": "https://github.com/edsml-jz2321/QuoteMem#readme",
+  "homepage": "https://github.com/QuoteMem/QuoteMem#readme",
   "bugs": {
-    "url": "https://github.com/edsml-jz2321/QuoteMem/issues"
+    "url": "https://github.com/QuoteMem/QuoteMem/issues"
   },
   "keywords": [
     "dsh-plugin",

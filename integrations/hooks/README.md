@@ -35,7 +35,7 @@ Claude Code, Codex and OpenCode have their own adapters in
    hooks then start the service on your computer by themselves when it is
    first needed (this needs [uv](https://docs.astral.sh/uv/)), and read its
    token from its data folder. A service you start yourself works too; see
-   [Use with your agents](https://github.com/edsml-jz2321/QuoteMem/blob/main/docs/agents.md).
+   [Use with your agents](https://github.com/QuoteMem/QuoteMem/blob/main/docs/agents.md).
 2. **Install Node 20.3 or later** and make sure it is on `PATH`.
 3. **Install the hooks.** The shortest way is the npm package:
 

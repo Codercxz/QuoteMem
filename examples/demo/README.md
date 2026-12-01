@@ -52,7 +52,7 @@ the `quotemem` command, set up once with `npm install -g quotemem` and
 `quotemem setup`:
 
 ```bash
-git clone https://github.com/edsml-jz2321/QuoteMem.git
+git clone https://github.com/QuoteMem/QuoteMem.git
 cd QuoteMem
 quotemem serve &
 node examples/demo/demo.mjs
