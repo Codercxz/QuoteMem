@@ -499,7 +499,7 @@ export async function runHook({ host, event = '', input, env }) {
   if (action.action === 'prompt') forgetWait = forgetWaitMs(host, turnSettings, configuredTimeoutMs(host, event, env, input));
   const digestTime = action.action === 'start' && digestOn ? digestTimes(configuredTimeoutMs(host, event, env, input) ?? hookTimeoutMs(host, event), settings) : null;
   if (digestTime) forgetWait = digestTime.wait;
-  const memory = new HookMemory({ settings: turnSettings, log, host: label, label: `QuoteMem ${HOSTS[host].name} hook`, env: full, overlap: host === 'cursor', reliableEnd: HOSTS[host].reliableEnd !== false, forgetWaitMs: forgetWait, idleWait: true });
+  const memory = new HookMemory({ settings: turnSettings, log, host: label, label: `QuoteMem ${HOSTS[host].name} hook`, env: full, overlap: host === 'cursor', reliableEnd: HOSTS[host].reliableEnd !== false, forgetWaitMs: forgetWait, idleWait: true, listFolder: true });
   idleArm = () => memory.armIdle();
   switch (action.action) {
     case 'prompt': {

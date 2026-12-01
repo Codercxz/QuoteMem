@@ -34,6 +34,7 @@ import contextvars
 import functools
 import hashlib
 import json
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -74,7 +75,13 @@ from quotemem.core.identity import integrity_digest, new_ulid, scope_id
 from quotemem.core.knowledge import KnowledgeReadView
 from quotemem.core.query import FrozenScopeGrantSetV1, QueryBundleV1, ReturnedItemV1, ScopeV1
 from quotemem.core.readability import Readability, VersionContent
-from quotemem.core.recall import Hidden, carried_parts, recall_interactive, recall_pure
+from quotemem.core.recall import (
+    Hidden,
+    carried_parts,
+    recall_interactive,
+    recall_pure,
+    warm_recall,
+)
 from quotemem.core.recall_agent import SHADOW_PURPOSE, AgentContext, ForgetShadow, Status
 from quotemem.core.recall_corpora import EvidenceDocument, MemoryDocument
 from quotemem.core.recall_snapshot import RecallSnapshot, evidence_record
@@ -105,6 +112,12 @@ MAX_SHADOW_DIGESTS = 200_000
 """Term digests the interactive Search keeps for its forget shadow before starting over."""
 MAX_STALE_RECOMPUTES = 1
 """One recompute at a fresh pin; the next stale attempt is ``delivery_busy``."""
+WARM_QUERY = "memory"
+"""The keyword query of `SearchUseCase.warm`: what it builds does not depend on the query."""
+WARM_AFTER_SEARCH_SECONDS = 600.0
+"""How recently a scope must have been searched for an Add to build its next Search's reads."""
+MAX_SEARCHED_SCOPES = 4096
+"""The scopes whose last Search time `SearchUseCase` keeps; the oldest go first."""
 
 type Profile = Literal["product", "bench"]
 
@@ -514,6 +527,9 @@ class SearchUseCase:
             max_workers=8, thread_name_prefix="quotemem-search-embedding",
         )
         self._shadow_keys: dict[str, str] = {}
+        # When each scope was last searched (monotonic seconds), oldest first.
+        self._searched: dict[str, float] = {}
+        self._searched_lock = threading.Lock()
 
     def __call__(self, request: SearchRequest, delivery: SearchDelivery) -> None:
         """Run ``search``; the controller's Search operation takes this object."""
@@ -543,6 +559,11 @@ class SearchUseCase:
         ):
             raise QuoteMemError("invalid_request", "Search requires an exact user identity")
         scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", request.user_id))
+        with self._searched_lock:
+            self._searched.pop(scope.scope_id, None)
+            self._searched[scope.scope_id] = time.monotonic()
+            while len(self._searched) > MAX_SEARCHED_SCOPES:
+                del self._searched[next(iter(self._searched))]
         mode = search_mode(self._profile, request.as_of)
         if self._interactive is not None:
             delivery = DeadlineDelivery(
@@ -558,6 +579,55 @@ class SearchUseCase:
                     queue = stack.enter_context(plugin_delivery.queues.queue(scope.scope_id))
             published = queue is not self._queue
             self._search(request, scope, mode, delivery, queue, published=published)
+
+    def warm(self, user_id: str) -> None:
+        """Build now what the next Search of a user reads from its scope that no query changes.
+
+        An Add changes its user's scope, so the next Search reads a new view of it whose
+        corpora, and for the interactive profile whose scope reading, it builds first: on a
+        long history, most of its time. The Add's reception calls this once the Add is
+        stored, outside the Writer: under a Search pin of its own, as a Search pins, it
+        builds them (`warm_recall`) in the view's cache, where the next Search of the same
+        view finds them. Only a scope searched in the last `WARM_AFTER_SEARCH_SECONDS` is
+        built (a user who searches between Adds; Adds with no Search between them build
+        nothing), and nothing is built while an accepted forget withholds part of the
+        scope, which such a Search never keeps. It calls no provider, ranks nothing and
+        delivers nothing; an unregistered scope registers nothing.
+
+        Args:
+            user_id: The exact external user whose Add was stored.
+
+        Raises:
+            QuoteMemError: As a Search's pin and preparation; the caller ignores them, and
+                the next Search builds what is missing.
+        """
+        scope = ScopeV1(scope_kind="user", scope_id=scope_id("user", user_id))
+        with self._searched_lock:
+            searched = self._searched.get(scope.scope_id)
+        if searched is None or time.monotonic() - searched > WARM_AFTER_SEARCH_SECONDS:
+            return
+        mode = search_mode(self._profile, None)
+        context = self._publisher.begin_search(self._resolve(scope), query_time=self._clock())
+        bundle = prepare_bench_query(
+            SearchRequest(query=WARM_QUERY, user_id=user_id, top_k=1),
+            policy=context.recall_policy, mode=mode, embedding_space=context.embedding_space,
+            embedding_epoch=context.embedding_token, query_time=context.query_time,
+            embedding=self._embedding, lexical_only=True,
+        ).bundle
+        with self._publisher.pin_search(context) as guard:
+
+            def operation(root: RecallSnapshot) -> None:
+                query = guard.search_bundle(context, bundle)
+                agent = None
+                if self._interactive is not None and _hidden(
+                        withheld_in(self._writer, scope.scope_id)) is None:
+                    agent = self._agent_context(scope)
+                warm_recall(
+                    root, query, query.policy_snapshot, allowed_scopes=context.allowed_scopes,
+                    mode=mode, cache=self._publisher.recall_corpora(root), context=agent,
+                )
+
+            guard.consume_search(context, operation)
 
     def _search(
         self,

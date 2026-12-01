@@ -251,21 +251,35 @@ and counts reworded memories separately. A follow-up note reports any extra
 removals from saving the request turn. The user calls no tool. When a
 new chat starts, the same agent's other chats' unsent turns go out, and the
 new chat's first question about memory waits up to 3 s for them to be
-stored. When depends on whether the agent reports a chat's end:
+stored. For a chat's first turn, when the service has no earlier batch of
+the user to complete first, it waits only for 0.8 s after the service saved
+it: the service can search it by then.
+What the user said in the last minutes in the same agent that the service
+cannot search yet comes with a memory question too, read from the plugin's
+own files and marked as said recently: its words are not stored yet (see
+integrations/core/README.md, Recent messages). None comes for a user with
+any forget on record, which the service says in each Search answer, nor
+for a week after a forget made through the plugins on this computer, by
+their hooks or their MCP servers.
+When depends on whether the agent reports a chat's end:
 - **Cursor and Cline** (a closed Cursor tab runs no session end, a closed
   console may run none; Cline has none): at the new chat's start (Cursor)
   and at its first prompt,
   every other chat with no turn running goes out at once. A fact said seconds
-  before in a chat closed just now is then found by the new chat's first
-  question, when the service stores it within those 3 s. A chat whose turn
-  still runs keeps its batch, and goes once it has been idle a minute.
+  before in a chat closed just now is then in the new chat's first memory
+  question, from the service when it can search it within those 3 s, else as
+  a recent message, unless a forget, a word of forgetting or a credential
+  holds the recent messages back. A chat whose turn still runs keeps its
+  batch, and goes once it has been idle a minute.
 - **Claude Code, Codex, Gemini CLI, Devin, goose, OpenCode, OpenClaw and
   DSH**: a closed chat goes out at its own session end. A new chat sends the
   other chats only once they have been idle a minute, at its start (Claude
   Code, Codex) or at any of its prompts in its first 10 minutes, so chats in
   use (many workers at once) keep their batches. A fact said seconds before
   in a chat left open goes out at the new chat's first hook after that chat
-  has been idle a minute.
+  has been idle a minute; until the service can search it, a memory question
+  in the same agent gets it as a recent message, unless a forget, a word of
+  forgetting or a credential holds the recent messages back.
 
 Otherwise a chat's last turns go out when it ends, or before a forget. A
 chat's last turns are saved once it has been idle for 5 minutes
@@ -295,7 +309,9 @@ until a later forget rewrites it, so delete the file to remove the text sooner.
 Words said before a forget and saved later normally get it again; words known
 to be said after it are kept.
 A forget through the MCP tools is kept only next to an automatic-memory
-plugin, once confirmed or when nothing matched.
+plugin, once confirmed or when nothing matched. Without one, only the time
+of such a forget is noted, with no words, so that the plugins on this
+computer give no recent message for a week.
 
 ## Agent support at a glance
 

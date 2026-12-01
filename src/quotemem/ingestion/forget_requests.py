@@ -76,13 +76,15 @@ one where they differ:
 
 from __future__ import annotations
 
+import functools
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
 from quotemem.core.forget_match import TIES
 from quotemem.core.forget_pick import MAX_FORGET_STATEMENT_CHARS
+from quotemem.core.forget_reword import title_before
 from quotemem.core.recall_agent import CALENDAR, SENTENCE, request_sentences
 from quotemem.core.run_inputs import InputMessageV1
 from quotemem.core.sensitivity_rules import classify
@@ -826,7 +828,10 @@ def _contentful(sentence: str) -> bool:
     return any(term not in _FILLER for term in _terms(_ZH_FILLER.sub("", sentence)))
 
 
+@functools.lru_cache(maxsize=128)
 def _request(sentence: str, *, assistant: bool, complete: bool) -> _Found | None:
+    """The request a sentence makes (`_english`, `_chinese`), read once for each sentence: a
+    turn's admission and its forget read the same sentences' requests several times."""
     return (_english(sentence, assistant=assistant, complete=complete)
             or _chinese(sentence, assistant=assistant, complete=complete))
 
@@ -922,6 +927,12 @@ _WHOLE_EN = re.compile(
 _WHOLE_ZH = re.compile(
     r"^(?:关于|有关)?(?P<who>[^，,。；;\s]+?)的(?:一切|所有事情?|所有|全部)$")
 _WHOLE_NAME_EN = re.compile(r"^[A-Z][a-z]+(?: [A-Z][a-z]+)?$")
+_WHOLE_TITLE_EN = re.compile(
+    r"^(?:(?:[Pp]rof|[Dd]r|[Mm]rs?|[Mm][sx])\.?|[Pp]rofessor|[Dd]octor|[Aa]unt|[Uu]ncle|[Cc]oach|"
+    r"[Cc]aptain)\s+(?P<name>[A-Z][a-z]+(?: [A-Z][a-z]+)?)$")
+_ZH_FULL_NAME = re.compile(
+    rf"^(?:欧阳|上官|司马|诸葛|慕容|东方|皇甫|令狐|宇文|尉迟|夏侯|南宫|司徒|公孙|端木|西门|"
+    rf"[{_ZH_SURNAMES}乔柳温傅颜倪齐骆])[\u4e00-\u9fff]{{1,2}}$")
 _WHOLE_TIE_EN = re.compile(r"^(?:my|our)\s+(?P<tie>[a-z][a-z' -]*)$", re.IGNORECASE)
 _WHOLE_TIE_ZH = re.compile(r"^我们?的?(?P<tie>[\u4e00-\u9fff]{1,6})$")
 
@@ -991,22 +1002,109 @@ def whole_referent(statement: str) -> tuple[Literal["name", "tie"], str] | None:
     ("my ex"), "everything about Jordan" and "忘掉阿杰" a name, "我前男友的一切" a tie; None
     for any other request (`StatementForget`'s whole-person rule takes every memory of exactly
     that one person, and nothing when the words name several or none). A whole request
-    sentence is read by its object (`_said_object`)."""
+    sentence is read by its object (`_said_object`). A name alone is a person asked as a
+    whole too ("Marbury", "Prof. Ingersoll", "沈若溪": `_named_alone`), but only a person
+    (`person_only`)."""
+    found = _whole(statement)
+    return None if found is None else (found[0], found[1])
+
+
+def person_only(statement: str) -> bool:
+    """Whether the name a request asks to forget as a whole takes only a person the store
+    holds under it, never a place, a firm or a brand of that name (`StatementForget`): a name
+    alone ("Marbury", "Prof. Ingersoll", "沈若溪"), a name after a title, and a Latin or a full
+    Han name in 关于…的一切. A name after "everything about" ("everything about Jordan") and 阿杰
+    or 小李 take whoever the store names so."""
+    found = _whole(statement)
+    return found is not None and found[2]
+
+
+def _whole(statement: str) -> tuple[Literal["name", "tie"], str, bool] | None:
+    """`whole_referent`, and whether its name takes only a person (`person_only`)."""
     text = _ZH_PARTICLES.sub("", _said_object(statement))
     who = None
     if (found := _WHOLE_EN.match(text)) is not None:
         who = found["who"].strip()
         if _WHOLE_NAME_EN.match(who):
-            return "name", who
-        return ("tie", who) if _WHOLE_TIE_EN.match(who) else None
+            return "name", who, False
+        if _WHOLE_TITLE_EN.match(who):
+            return "name", who, True
+        return ("tie", who, False) if _WHOLE_TIE_EN.match(who) else None
     if (found := _WHOLE_ZH.match(text)) is not None:
         who = found["who"]
     if who is None:
+        # A name alone, as the plugins pass a plain request ("forget Marbury", "忘掉沈若溪").
         who = text
-        return ("name", who) if _ZH_NAME.match(who) and who not in _ZH_A_WORDS else None
-    if _ZH_NAME.match(who) and who not in _ZH_A_WORDS:
-        return "name", who
-    return ("tie", who) if _WHOLE_TIE_ZH.match(who) else None
+    elif not _named_alone(who):
+        return ("tie", who, False) if _WHOLE_TIE_ZH.match(who) else None
+    if not _named_alone(who):
+        return None
+    return "name", who, _ZH_NAME.match(who) is None
+
+
+def _named_alone(text: str) -> bool:
+    """Whether words are a name and nothing else: one or two words in title case, after a
+    title or not ("Marbury", "Prof. Ingersoll"), a common surname and one or two characters
+    ("沈若溪", "欧阳明月"), or a person called by 阿, 小 or 老 ("阿杰", "小李")."""
+    if _ZH_NAME.match(text):
+        return text not in _ZH_A_WORDS
+    return bool(_WHOLE_NAME_EN.match(text) or _WHOLE_TITLE_EN.match(text)
+                or _ZH_FULL_NAME.match(text))
+
+
+def without_title(name: str) -> str:
+    """A name without a title before it ("Ingersoll" of "Prof. Ingersoll"); the name itself
+    otherwise."""
+    found = _WHOLE_TITLE_EN.match(name.strip())
+    return name.strip() if found is None else found["name"]
+
+
+_TITLE_FORMS: Final = {"professor": "prof", "doctor": "dr"}
+"""A title written out, in its short form ("Professor Ingersoll" is "Prof. Ingersoll")."""
+
+
+def _title_of(name: str) -> str | None:
+    """The title before a name in its short form ("prof" of "Prof. Ingersoll" and of
+    "Professor Ingersoll"); None without one."""
+    if _WHOLE_TITLE_EN.match(name.strip()) is None:
+        return None
+    word = name.split()[0].rstrip(".").casefold()
+    return _TITLE_FORMS.get(word, word)
+
+
+def titles_agree(asked: str, names: Iterable[str]) -> bool:
+    """Whether a name asked may be the person the store names ``names``: when it has a title,
+    each of their names that is the same name without its title has no title or the same one
+    ("Ingersoll" or "Professor Ingersoll" for "Prof. Ingersoll"; never "Dr. Lee" for "Prof.
+    Lee", nor a person named both "Lee" and "Dr. Lee"). A name without a title agrees."""
+    title = _title_of(asked)
+    if title is None:
+        return True
+    untitled = without_title(asked).casefold()
+    return all(_title_of(name) in (None, title) for name in names
+               if without_title(name).casefold() == untitled)
+
+
+def bears_title(asked: str, names: Iterable[str]) -> bool:
+    """Whether one of a stored person's ``names`` is the titled name asked with its title
+    ("Professor Lee" for "Prof. Lee"): that one is meant before a bare "Lee"."""
+    title = _title_of(asked)
+    untitled = without_title(asked).casefold()
+    return title is not None and any(
+        _title_of(name) == title and without_title(name).casefold() == untitled for name in names)
+
+
+def titled_as_asked(statement: str, asked: str) -> bool:
+    """Whether a statement shows a titled name asked only after its own title ("Prof. Lee",
+    "Professor Ann Lee" for "Prof. Lee", `title_before`): a bare "Lee" or a "Dr. Lee" may be
+    another person of that name. True for a name asked without a title."""
+    title = _title_of(asked)
+    if title is None:
+        return True
+    name = re.escape(without_title(asked))
+    shown = {title_before(statement, found.start())
+             for found in re.finditer(rf"(?<![\w'’-]){name}(?![\w'’-])", statement)}
+    return shown == {title_before(asked, len(asked) - len(without_title(asked)))}
 
 
 def is_request(text: str, *, complete: bool = False) -> bool:

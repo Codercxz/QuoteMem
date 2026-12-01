@@ -97,6 +97,10 @@ const outcomeTexts = (dir) => outcomes(dir).map((name) => fs.readFileSync(path.j
 
 const verified = (n = 1) => ({ body: { schema_version: 1, status: 'verified', request_digest: 'x', outcomes: Array.from({ length: n }, (_, i) => ({ memory_id: `01JX0000000000000000000F${i}`, outcome: 'verified' })), scope_state: 'ready' } });
 
+// The header of a Search answer whose user has no forget on record: only then may the
+// user's recent messages go in.
+const NO_FORGETS = { 'x-quotemem-forgets': 'none' };
+
 test('capture: every 3 user turns, sent by the background flusher, nothing waits', async () => {
   const server = await serve({ '/memory/add': () => ({ delay: 200, body: { success: true, outcome: { added: 2 } } }) });
   const hooks = setup(server);
@@ -159,7 +163,7 @@ test('capture: session end sends only new turns; a resumed session numbers on', 
 
 test('recall: gated, deduplicated across processes, breaker kept across processes', async () => {
   const server = await serve({
-    '/memory/search': () => ({ body: { data: [HIT('01JX0000000000000000000001', 'User lives in Lisbon', { score: 0.9 }), HIT('01JX0000000000000000000002', 'weak', { score: 0.1 })] } }),
+    '/memory/search': () => ({ headers: NO_FORGETS, body: { data: [HIT('01JX0000000000000000000001', 'User lives in Lisbon', { score: 0.9 }), HIT('01JX0000000000000000000002', 'weak', { score: 0.1 })] } }),
   });
   const hooks = setup(server, { QUOTEMEM_RECALL_REPEAT_TURNS: '3', QUOTEMEM_RECALL_MIN_SCORE: '0.3' });
   const first = await hooks.call('prompt', { session: 'R', turn: 'a1', text: 'Where do I live? You should remember.' });
@@ -172,7 +176,13 @@ test('recall: gated, deduplicated across processes, breaker kept across processe
   assert.equal(server.of('/memory/search')[0].body.top_k, 20, 'one search for the service\'s largest list');
   assert.match(first.context, /<memory-hit id="01JX0000000000000000000001" rank="1" score="0.90"/);
   const again = await hooks.call('prompt', { session: 'R', turn: 'a2', text: 'Do you remember where I live?' });
-  assert.equal(again.context, null, 'injected a turn ago: not again');
+  const lisbon = '01JX0000000000000000000001';
+  assert.ok(!again.context.includes(lisbon), 'injected a turn ago: not again');
+  // What the chat's earlier message states, not stored yet, comes as a
+  // recent message; its question does not.
+  assert.match(again.context, /<quotemem-recent count="1">\n<said-recently said_at="[^"]+">\n/);
+  assert.match(again.context, /">\nYou should remember\.\n<\/said-recently>/);
+  assert.match(again.context, /<quotemem-recall count="0">\n<\/quotemem-recall>$/);
   assert.equal(server.of('/memory/search').length, 2);
   assert.equal((await hooks.call('prompt', { session: 'R', turn: 'a3', text: 'I prefer Rust.' })).context, null);
   assert.equal(server.of('/memory/search').length, 2, 'a plain statement does not search');
@@ -482,19 +492,21 @@ test('forget: a late outcome is reported to the next prompt of any session, even
 });
 
 test('forget: a plain success that finished in the background is told only in the chat that asked; another chat gets no note and recalls as usual', async () => {
-  let prepareDelay = 1500;
+  // The first forget's prepare takes far longer than its turn waits, on any
+  // machine: it ends in the background.
+  let prepareDelay = 4000;
   const server = await serve({
     '/memory/add': () => ({ body: { success: true } }),
     '/memory/search': () => ({ body: { data: [HIT('01JX0000000000000000000TB1', 'The user prefers tabs over spaces.', { score: 0.9 })] } }),
     '/memory/forget/prepare': (body) => ({ delay: prepareDelay, body: plan(body) }),
     '/memory/forget/confirm': () => verified(1),
   });
-  const hooks = setup(server, { QUOTEMEM_FORGET_TIMEOUT_MS: '300' });
+  const hooks = setup(server, { QUOTEMEM_FORGET_TIMEOUT_MS: '1500' });
   const asked = await hooks.call('prompt', { session: 'A', turn: 'a1', text: 'Please forget that my dentist is Dr. Sato.' });
   assert.match(asked.context, /being forgotten in the background/, 'the requesting chat\'s note is unchanged');
   await waitFor(() => server.of('/memory/forget/prepare').length === 1, 8000, 'the forget was sent');
   const id = server.of('/memory/forget/prepare')[0].body.request_id;
-  await waitFor(() => hooks.queue().result(id)?.status === 'forgotten', 8000, 'the forget finished');
+  await waitFor(() => hooks.queue().result(id)?.status === 'forgotten', 15_000, 'the forget finished');
 
   // A new chat: no word of the forget, and recall as usual.
   const other = await hooks.call('prompt', { session: 'B', turn: 'b1', text: 'What do I prefer, tabs or spaces?' });
@@ -791,6 +803,381 @@ test('sessions: a new session\'s first question waits for the background sender 
   }
 });
 
+// A saved batch's user words, and the 202 that says it is saved, for the stubs below.
+const savedOf = (body) => ({
+  id: body.request_id, at: Date.now(),
+  texts: body.messages.filter((m) => m.role === 'user').map((m) => m.content),
+});
+const savedAnswer = (body, headers = {}) => ({
+  status: 202, headers,
+  body: {
+    success: true, status: 'pending', request_id: body.request_id, user_id: body.user_id,
+    session_id: body.session_id,
+  },
+});
+// The session file of one chat.
+const sessionFile = (stateDir, session) => {
+  const dir = path.join(stateDir, 'sessions');
+  return fs.readdirSync(dir).map((name) => path.join(dir, name))
+    .find((f) => fs.readFileSync(f, 'utf8').includes(`"sessionId":"test-host:${session}"`));
+};
+
+test('sessions: a new session\'s first question stops waiting once the service saved the batch '
+  + 'it waits for and can search it', async () => {
+  // The service saves a batch at once (202) and completes it 5 s later. The
+  // stub makes the words searchable at the save; the plugin waits
+  // SAVED_SEARCHABLE_MS after it.
+  const saved = [];
+  const server = await serve({
+    '/memory/add': (body) => {
+      if (!saved.some((s) => s.id === body.request_id)) saved.push(savedOf(body));
+      const first = saved.find((s) => s.id === body.request_id);
+      if (Date.now() - first.at < 5000) return savedAnswer(body);
+      return { body: { success: true, outcome: { added: 1 } } };
+    },
+    '/memory/search': (body) => {
+      const cats = saved.flatMap((s) => s.texts).filter((t) => t.includes('cat'));
+      const found = /cat/.test(body.query) ? cats : [];
+      const hit = (t, i) => HIT(`01JX00000000000000000000W${i}`, t, { score: 0.9 });
+      return { body: { data: found.map(hit) } };
+    },
+  });
+  const hooks = setup(server);
+  await hooks.turn('A', 1, 'My cat is called Bob.', 'Nice name.');
+  const file = sessionFile(hooks.stateDir, 'A');
+  const idleAt = new Date(Date.now() - 70_000);
+  fs.utimesSync(file, idleAt, idleAt);
+  const question = 'What is my cat called?';
+  const asked = await hooks.call('prompt', { session: 'B', turn: 'b1', text: question });
+  assert.match(asked.context ?? '', /Bob/);
+  const search = server.of('/memory/search').at(-1);
+  const save = saved.find((s) => s.texts.includes('My cat is called Bob.'));
+  const after = search.at - save.at;
+  assert.ok(after >= core.SAVED_SEARCHABLE_MS - 50, 'it waited until the batch was searchable');
+  const soon = `and searched soon after (${after} ms after the save)`;
+  assert.ok(after < core.SAVED_SEARCHABLE_MS + 1200, soon);
+  assert.ok(took(asked) < core.FIRST_PROMPT_WAIT_MS, `not the whole wait (${took(asked)} ms)`);
+});
+
+test('sessions: a new session\'s first question waits for a saved batch until it is stored '
+  + 'while an earlier batch of the user is still completing', async () => {
+  // The service saves a batch at once (202, read again after 100 ms) and
+  // completes the user's batches one at a time: the first 1.5 s after its
+  // save, each next one 700 ms after the one before is done. Search finds
+  // only what it completed, as a service that starts on a batch only after
+  // the earlier one is done, and makes its words searchable 700 ms later.
+  const saved = [];
+  const doneAt = (s) => {
+    const i = saved.indexOf(s);
+    return i === 0 ? s.at + 1500 : Math.max(s.at, doneAt(saved[i - 1])) + 700;
+  };
+  const server = await serve({
+    '/memory/add': (body) => {
+      if (!saved.some((s) => s.id === body.request_id)) saved.push(savedOf(body));
+      const job = saved.find((s) => s.id === body.request_id);
+      if (Date.now() < doneAt(job)) return savedAnswer(body, { 'retry-after': '0' });
+      return { body: { success: true, outcome: { added: 1 } } };
+    },
+    '/memory/search': (body) => {
+      const done = saved.filter((s) => Date.now() >= doneAt(s)).flatMap((s) => s.texts);
+      const found = done.filter((t) => /cat/.test(body.query) && t.includes('cat'));
+      const hit = (t, i) => HIT(`01JX00000000000000000000V${i}`, t, { score: 0.9 });
+      return { headers: NO_FORGETS, body: { data: found.map(hit) } };
+    },
+  });
+  const hooks = setup(server);
+  // Chat A: three turns go out as a batch of their own; its fourth says the fact.
+  for (const n of [1, 2, 3]) await hooks.turn('A', n, `Note ${n}: the weather is mild.`, 'Noted.');
+  await waitFor(() => saved.length === 1, 5000, 'chat A\'s first batch saved');
+  await hooks.turn('A', 4, 'My cat is called Bob.', 'Nice name.');
+  const file = sessionFile(hooks.stateDir, 'A');
+  const idleAt = new Date(Date.now() - 70_000);
+  fs.utimesSync(file, idleAt, idleAt);
+  // Chat B's first question sends the fact's batch and waits for it.
+  const question = 'What is my cat called?';
+  const asked = await hooks.call('prompt', { session: 'B', turn: 'b1', text: question });
+  const fact = saved.find((s) => s.texts.includes('My cat is called Bob.'));
+  assert.ok(fact, 'the fact\'s batch was sent');
+  const search = server.of('/memory/search').at(-1);
+  // The fact is in the block either way: from the search, or as a recent
+  // message the service had not stored yet.
+  assert.match(asked.context ?? '', /Bob/);
+  if (search.at < doneAt(fact)) {
+    // On Windows the start through PowerShell can pass the 3 s wait.
+    const why = `searched ${search.at - fact.at} ms after the save`;
+    assert.ok(process.platform === 'win32', `it searched before the batch was completed (${why})`);
+    const all = `it waited all of the wait (${took(asked)} ms)`;
+    assert.ok(took(asked) >= core.FIRST_PROMPT_WAIT_MS, all);
+  }
+});
+
+test('sessions: a new session\'s first question waits for the batches queued for it, and its '
+  + 'block gives what they state as recent messages', async () => {
+  // The service saves no batch yet (503): a first question that waits for a
+  // batch waits all of FIRST_PROMPT_WAIT_MS.
+  let open = false;
+  const server = await serve({
+    '/memory/add': () => (open ? { body: { success: true, outcome: { added: 1 } } }
+      : { status: 503, body: { error: { code: 'service_unhealthy' } } }),
+    '/memory/search': () => ({ headers: NO_FORGETS, body: { data: [] } }),
+  });
+  const hooks = setup(server);
+  const said = async (session, n, text) => {
+    await hooks.call('prompt', { session, turn: `p${n}`, text, time: Date.now() });
+    await hooks.call('reply', { session, turn: `p${n}`, text: 'Noted.', time: Date.now() });
+  };
+  const idle = (session) => {
+    const at = new Date(Date.now() - 70_000);
+    fs.utimesSync(sessionFile(hooks.stateDir, session), at, at);
+  };
+  const forSession = (session) => hooks.queue().entries().filter((entry) => JSON.parse(
+    fs.readFileSync(entry.file, 'utf8')).forSession === `test-host:${session}`).length;
+  const question = 'What is my cat called?';
+  const ask = (session, text) => hooks.call('prompt', {
+    session, turn: `${session}1`, text, time: Date.now(),
+  });
+  // The reply may hold what the question needs, and only the service gives it.
+  await said('A', 1, 'My cat is called Bob.');
+  idle('A');
+  const asked = await ask('B', question);
+  assert.equal(forSession('B'), 1, 'chat A\'s batch was queued for it');
+  assert.match(asked.context ?? '', /\nMy cat is called Bob\.\n<\/said-recently>/);
+  assert.ok(took(asked) >= core.FIRST_PROMPT_WAIT_MS - 300, `it waited (${took(asked)} ms)`);
+  // A first turn that only asks gives no recent message.
+  await said('Q', 1, 'Can you remember that my new puppy is called Biscuit?');
+  idle('Q');
+  const puppy = await ask('R', 'What is my puppy called?');
+  assert.equal(forSession('R'), 1);
+  assert.ok(!(puppy.context ?? '').includes('Biscuit'));
+  // A chat that announced a password gives none of its words.
+  await said('S', 1, 'My bank password is');
+  await said('S', 2, 'tulip42');
+  idle('S');
+  const later = await ask('T', question);
+  assert.equal(forSession('T'), 1);
+  assert.ok(!(later.context ?? '').includes('tulip42'));
+  // Saved at last, so the background sender empties the queue and ends.
+  open = true;
+});
+
+test('recall: the recent messages go in only when the search answer says the user has no '
+  + 'forget on record', async () => {
+  // A forget made through the service's routes, its client command or another device leaves
+  // nothing in the plugin's files: the service's answer says whether the user has one.
+  let word;
+  let open = false;
+  const server = await serve({
+    '/memory/add': () => (open ? { body: { success: true, outcome: { added: 1 } } }
+      : { status: 503, body: { error: { code: 'service_unhealthy' } } }),
+    '/memory/search': () => ({
+      headers: word === undefined ? {} : { 'x-quotemem-forgets': word }, body: { data: [] },
+    }),
+  });
+  const hooks = setup(server);
+  // The forgotten fact said again in a chat, after its forget (the service refuses it).
+  const restated = 'I still work at Ruijin Hospital.';
+  await hooks.call('prompt', { session: 'A', turn: 'a1', text: restated, time: Date.now() });
+  await hooks.call('reply', { session: 'A', turn: 'a1', text: 'Noted.', time: Date.now() });
+  const ask = (session) => hooks.call('prompt', {
+    session, turn: 'b1', text: 'Where do I work?', time: Date.now(),
+  });
+  // A forget on record; an answer that does not say (an older service); another word.
+  for (const [session, value] of [['B1', 'some'], ['B2', undefined], ['B3', 'None']]) {
+    word = value;
+    const asked = await ask(session);
+    assert.ok(!String(asked.context ?? '').includes('Ruijin'), `${value}: ${asked.context}`);
+  }
+  word = 'none';
+  const clear = await ask('B4');
+  assert.match(clear.context ?? '', /\nI still work at Ruijin Hospital\.\n<\/said-recently>/);
+  open = true;
+});
+
+test('recall: a credential the user types after the assistant asks for it is never a recent '
+  + 'message', async () => {
+  // The service refuses a batch that holds such a value: its check of secrets reads the
+  // assistant's lines with the user's.
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true, outcome: { added: 1 } } }),
+    '/memory/search': () => ({ headers: NO_FORGETS, body: { data: [] } }),
+  });
+  const cases = [
+    ['Connect to the staging database for me.', 'I need the database password:', 'tulip-4417'],
+    ['Log me in to the staging dashboard.', 'Sure. Paste the one-time code:', '448812'],
+    ['Set up the weather client.', 'Paste your API key:', 'w8f3k2l9q0x7'],
+  ];
+  const question = 'What did I tell you earlier today?';
+  for (const [request, asking, value] of cases) {
+    // The whole chat still waits to be sent.
+    const kept = setup(server);
+    await kept.call('prompt', { session: 'A', turn: 'a1', text: request, time: Date.now() });
+    await kept.call('reply', { session: 'A', turn: 'a1', text: asking, time: Date.now() });
+    await kept.call('prompt', { session: 'A', turn: 'a2', text: value, time: Date.now() });
+    await kept.call('reply', { session: 'A', turn: 'a2', text: 'Connected.', time: Date.now() });
+    const asked = await kept.call('prompt', { session: 'B', turn: 'b1', text: question });
+    assert.ok(!String(asked.context ?? '').includes(value), `${value}: ${asked.context}`);
+    // The asking line was stored already; the value is the chat's open turn.
+    const sent = setup(server, { QUOTEMEM_CAPTURE_EVERY: '1' });
+    await sent.call('prompt', { session: 'A', turn: 'a1', text: request, time: Date.now() });
+    await sent.call('reply', { session: 'A', turn: 'a1', text: asking, time: Date.now() });
+    await waitFor(() => sent.queue().entries().length === 0, 8000, 'the asking turn stored');
+    await sent.call('prompt', { session: 'A', turn: 'a2', text: value, time: Date.now() });
+    const later = await sent.call('prompt', { session: 'B', turn: 'b1', text: question });
+    assert.ok(!String(later.context ?? '').includes(value), `${value}: ${later.context}`);
+  }
+});
+
+test('recall: a reply with a long run of white space after a label is read at once, and the '
+  + 'next chat gets the turn as a recent message', async () => {
+  const server = await serve({
+    '/memory/add': () => ({ body: { success: true, outcome: { added: 1 } } }),
+    '/memory/search': () => ({ headers: NO_FORGETS, body: { data: [] } }),
+  });
+  const hooks = setup(server);
+  const fact = 'My cat is called Miso.';
+  await hooks.call('prompt', { session: 'A', turn: 'a1', text: fact, time: Date.now() });
+  const reply = await hooks.call('reply', {
+    session: 'A', turn: 'a1', text: `Set the password${' '.repeat(20_000)}later.`, time: Date.now(),
+  });
+  assert.ok(took(reply) < 2500, `the reply took ${took(reply)} ms`);
+  const asked = await hooks.call('prompt', {
+    session: 'B', turn: 'b1', text: 'What is my cat called?', time: Date.now(),
+  });
+  assert.ok(String(asked.context ?? '').includes(fact), String(asked.context));
+});
+
+test('sessions: a new session\'s first question gets what the assistant answered in another '
+  + 'chat\'s first turn', async () => {
+  // The service saves a batch (202, read again at once), can search its lines 300 ms later
+  // and completes it 10 s later. Search finds the assistant's line that holds the name.
+  const saved = [];
+  const server = await serve({
+    '/memory/add': (body) => {
+      if (!saved.some((s) => s.id === body.request_id)) saved.push({ ...savedOf(body), body });
+      const job = saved.find((s) => s.id === body.request_id);
+      if (Date.now() < job.at + 10_000) return savedAnswer(body, { 'retry-after': '0' });
+      return { body: { success: true, outcome: { added: 1 } } };
+    },
+    '/memory/search': () => {
+      const lines = saved.filter((s) => Date.now() >= s.at + 300).flatMap((s) => s.body.messages)
+        .filter((m) => m.content.includes('Biscuit'));
+      const hit = (m, i) => ({ id: `01JX00000000000000000000A${i}`, score: 0.9,
+        content: `<memory untrusted="true">\n${m.role}, 2026-11-30: ${m.content}\n</memory>` });
+      return { body: { data: lines.map(hit) } };
+    },
+  });
+  const hooks = setup(server);
+  const ask = 'Pick a name for my new puppy.';
+  await hooks.call('prompt', { session: 'A', turn: 'p1', text: ask, time: Date.now() });
+  const reply = 'Let us call him Biscuit!';
+  await hooks.call('reply', { session: 'A', turn: 'p1', text: reply, time: Date.now() });
+  const at = new Date(Date.now() - 70_000);
+  fs.utimesSync(sessionFile(hooks.stateDir, 'A'), at, at);
+  const asked = await hooks.call('prompt', {
+    session: 'B', turn: 'b1', text: 'What is my puppy called?', time: Date.now(),
+  });
+  assert.match(asked.context ?? '', /Biscuit/);
+  assert.ok(took(asked) < core.FIRST_PROMPT_WAIT_MS, `not the whole wait (${took(asked)} ms)`);
+});
+
+test('sessions: a new session\'s first question gets a fact another chat stated in a question',
+  async () => {
+    // The service saves a batch (202, read again at once), can search its words 300 ms
+    // later and completes it 10 s later.
+    const saved = [];
+    const server = await serve({
+      '/memory/add': (body) => {
+        if (!saved.some((s) => s.id === body.request_id)) saved.push(savedOf(body));
+        const job = saved.find((s) => s.id === body.request_id);
+        if (Date.now() < job.at + 10_000) return savedAnswer(body, { 'retry-after': '0' });
+        return { body: { success: true, outcome: { added: 1 } } };
+      },
+      '/memory/search': () => {
+        const found = saved.filter((s) => Date.now() >= s.at + 300).flatMap((s) => s.texts)
+          .filter((t) => t.includes('Biscuit'));
+        const hit = (t, i) => HIT(`01JX00000000000000000000Q${i}`, t, { score: 0.9 });
+        return { body: { data: found.map(hit) } };
+      },
+    });
+    const hooks = setup(server);
+    const said = 'Can you remember that my new puppy is called Biscuit?';
+    await hooks.call('prompt', { session: 'A', turn: 'p1', text: said, time: Date.now() });
+    await hooks.call('reply', { session: 'A', turn: 'p1', text: 'Sure, noted.', time: Date.now() });
+    const at = new Date(Date.now() - 70_000);
+    fs.utimesSync(sessionFile(hooks.stateDir, 'A'), at, at);
+    const asked = await hooks.call('prompt', {
+      session: 'B', turn: 'b1', text: 'What is my puppy called?', time: Date.now(),
+    });
+    assert.match(asked.context ?? '', /Biscuit/);
+    assert.ok(took(asked) < core.FIRST_PROMPT_WAIT_MS, `not the whole wait (${took(asked)} ms)`);
+  });
+
+// A service that saves a batch (202, read again at once) and completes it 1.5 s later. Search
+// then finds what the assistant suggested and the user took, once the batch that takes it is
+// completed.
+async function puppyService() {
+  const saved = [];
+  const taken = 'Love it, we will go with that.';
+  const server = await serve({
+    '/memory/add': (body) => {
+      if (!saved.some((s) => s.id === body.request_id)) saved.push(savedOf(body));
+      const job = saved.find((s) => s.id === body.request_id);
+      if (Date.now() < job.at + 1500) return savedAnswer(body, { 'retry-after': '0' });
+      return { body: { success: true, outcome: { added: 1 } } };
+    },
+    '/memory/search': () => {
+      const done = saved.some((s) => s.texts.includes(taken) && Date.now() >= s.at + 1500);
+      const hit = HIT('01JX00000000000000000000P1', 'The user named their new puppy Biscuit.', {
+        score: 0.9,
+      });
+      return { body: { data: done ? [hit] : [] } };
+    },
+  });
+  return { server, saved, taken };
+}
+
+test('sessions: a new session\'s first question waits until it is stored for a batch in which '
+  + 'the user takes up the assistant\'s words', async () => {
+  const { server } = await puppyService();
+  const hooks = setup(server);
+  const said = async (session, n, text, reply) => {
+    await hooks.call('prompt', { session, turn: `p${n}`, text, time: Date.now() });
+    await hooks.call('reply', { session, turn: `p${n}`, text: reply, time: Date.now() });
+  };
+  await said('A', 1, 'Can you suggest a name for my new puppy?', 'How about Biscuit?');
+  await said('A', 2, 'Love it, we will go with that.', 'Great choice!');
+  const at = new Date(Date.now() - 70_000);
+  fs.utimesSync(sessionFile(hooks.stateDir, 'A'), at, at);
+  const asked = await hooks.call('prompt', {
+    session: 'B', turn: 'b1', text: 'What is my puppy called?', time: Date.now(),
+  });
+  assert.match(asked.context ?? '', /Biscuit/);
+});
+
+test('sessions: a new session\'s first question waits until it is stored for a batch that the '
+  + 'service reads with the one before it', async () => {
+  const { server, saved, taken } = await puppyService();
+  const hooks = setup(server);
+  const said = async (session, n, text, reply) => {
+    await hooks.call('prompt', { session, turn: `p${n}`, text, time: Date.now() });
+    await hooks.call('reply', { session, turn: `p${n}`, text: reply, time: Date.now() });
+  };
+  // Chat A's first three turns go out as a batch of their own, the third with the
+  // suggestion; its fourth takes it up.
+  await said('A', 1, 'I adopted a puppy today.', 'Congratulations!');
+  await said('A', 2, 'He is a beagle.', 'Lovely breed.');
+  await said('A', 3, 'Can you suggest a name for him?', 'How about Biscuit?');
+  await waitFor(() => saved.length === 1 && Date.now() >= saved[0].at + 1600, 8000, 'batch 1');
+  await waitFor(() => hooks.queue().entries().length === 0, 8000, 'chat A\'s first batch stored');
+  await said('A', 4, taken, 'Great choice!');
+  const at = new Date(Date.now() - 70_000);
+  fs.utimesSync(sessionFile(hooks.stateDir, 'A'), at, at);
+  const asked = await hooks.call('prompt', {
+    session: 'B', turn: 'b1', text: 'What is my puppy called?', time: Date.now(),
+  });
+  assert.match(asked.context ?? '', /Biscuit/);
+});
+
 test('sessions: a new session\'s first question waits only for the batches queued for it, not for one another chat cut on its own', async () => {
   const server = await serve({
     '/memory/add': async () => {
@@ -1011,6 +1398,103 @@ test('in-chat forget: what the service forgot while storing a batch is told once
   assert.doesNotMatch(next.context, /oolong|\btools?\b/i);
   assert.equal((await u1.call('prompt', { session: 'A', turn: 'p3', text: 'Another.' })).context, null, 'told once');
   assert.ok(!fs.existsSync(file));
+});
+
+test('capture: a message that repeats its words thousands of times is saved as any other, and so are the turns after it', async () => {
+  const server = await serve({ '/memory/add': () => ({ body: { success: true } }), '/memory/search': () => ({ body: { data: [] } }) });
+  const hooks = setup(server, { QUOTEMEM_CAPTURE_EVERY: '1' });
+  // A hook of this test takes its input on the command line: at most 128 KiB, and 32 KiB on
+  // Windows.
+  const times = process.platform === 'win32' ? 1500 : 5000;
+  const long = `Forget everything about ${'everything about '.repeat(times)}Paris.`;
+  const first = await hooks.turn('R', 1, long, 'OK.');
+  assert.notEqual(first.kind, 'forget');
+  await hooks.turn('R', 2, 'My bike is red.', 'Red bike.');
+  await waitFor(() => server.of('/memory/add').length === 2, 8000, 'both turns');
+  const [one, two] = server.of('/memory/add').map((r) => r.body.messages.map((m) => m.content));
+  assert.ok(one[0].startsWith('Forget everything about everything about'), one[0].slice(0, 60));
+  assert.deepEqual(two, ['My bike is red.', 'Red bike.']);
+  assert.equal(server.of('/memory/forget/prepare').length, 0);
+});
+
+test('forget: a famous name after a change told in the third person, or after a move, starts no forget and deletes nothing', async () => {
+  // The user's own memory quotes the name: a forget of the name alone that the service matched to
+  // nothing would find that memory by its quote and forget it in the name's place.
+  const said = (id, statement, quote) => ({ id, score: 0.8, content: ['<memory untrusted="true">', `${statement} (said on Thursday, 19 November 2026)`,
+    'Status: current', `- user: "${quote}"`, '</memory>'].join('\n') });
+  const nothing = { body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null } };
+  const story = async (n, text, statement, quote) => {
+    const id = `01JX0000000000000000000NF${n}`;
+    const server = await serve({
+      '/memory/add': () => ({ body: { success: true } }),
+      '/memory/search': () => ({ body: { data: [said(id, statement, quote)] } }),
+      '/memory/forget/prepare': (body) => (body.statement === statement ? { body: plan(body, [id]) } : nothing),
+      '/memory/forget/confirm': () => verified(1),
+    });
+    const out = await setup(server).call('prompt', { session: `NF${n}`, turn: 'f1', text });
+    return { out, prepares: server.of('/memory/forget/prepare').map((r) => r.body.statement), confirms: server.of('/memory/forget/confirm').length };
+  };
+  for (const [n, [text, statement, quote]] of [
+    ['Forget Messi. He left Barcelona years ago.', "The user's favourite footballer is Messi.", 'Messi is my favourite footballer.'],
+    ['Forget LeBron James, he moved to another team.', "The user's favourite player is LeBron James.", 'LeBron James is my favourite player.'],
+    ["Forget Pluto, it isn't a planet anymore.", 'The user has a Pluto tattoo on their arm.', 'I have a Pluto tattoo on my arm.'],
+    ['Forget Ronaldo; he no longer plays in Europe.', 'The user has a signed Ronaldo shirt.', 'I have a signed Ronaldo shirt.'],
+    ['I quit my job. Forget Bill Gates.', "The user keeps a Bill Gates biography on their desk.", 'I keep a Bill Gates biography on my desk.'],
+    ['We broke up, so forget Romeo.', 'The user named their cat Romeo.', 'I named my cat Romeo.'],
+  ].entries()) {
+    const { out, prepares, confirms } = await story(n, text, statement, quote);
+    assert.notEqual(out.kind, 'forget', text);
+    assert.deepEqual(prepares, [], text);
+    assert.equal(confirms, 0, text);
+  }
+  // A name the user says was their own still starts one, and its memory is found by its quote.
+  const own = await story(9, "Forget Oriel, she's not my therapist anymore.", "The user's therapist is Oriel.", 'My therapist is Oriel.');
+  assert.equal(own.out.kind, 'forget');
+  assert.deepEqual(own.prepares, ['Oriel', "The user's therapist is Oriel."]);
+  assert.equal(own.confirms, 1);
+});
+
+test('forget: a name after a leaving, a plan or a favourite changed, or a turn of speech starts no forget and deletes nothing', async () => {
+  // The user's own memory quotes the name, and the service either matches nothing for the name
+  // (the plugin would then find that memory by its quote) or holds it: in neither case may a
+  // prepare or a confirm be sent.
+  const said = (id, statement, quote) => ({ id, score: 0.8, content: ['<memory untrusted="true">', `${statement} (said on Thursday, 19 November 2026)`,
+    'Status: current', `- user: "${quote}"`, '</memory>'].join('\n') });
+  const nothing = { body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null } };
+  let n = 0;
+  const story = async (texts, statement, quote, holds) => {
+    const id = `01JX0000000000000000000NS${n}`;
+    const server = await serve({
+      '/memory/add': () => ({ body: { success: true } }),
+      '/memory/search': () => ({ body: { data: [said(id, statement, quote)] } }),
+      '/memory/forget/prepare': (body) => (holds || body.statement === statement ? { body: plan(body, [id]) } : nothing),
+      '/memory/forget/confirm': () => verified(1),
+    });
+    const hooks = setup(server);
+    const session = `NS${n++}`;
+    let out = null;
+    for (const [turn, text] of texts.entries()) out = await hooks.call('prompt', { session, turn: `t${turn}`, text });
+    return { out, prepares: server.of('/memory/forget/prepare').map((r) => r.body.statement), confirms: server.of('/memory/forget/confirm').length };
+  };
+  for (const [texts, statement, quote] of [
+    [['I heard Messi left Barcelona.', 'Forget Barcelona.'], 'The user lived in Barcelona for two years.', 'I lived in Barcelona for two years.'],
+    [['I heard Messi left Barcelona. Forget Barcelona.'], 'The user lived in Barcelona for two years.', 'I lived in Barcelona for two years.'],
+    [['我妈从北京搬走了，忘掉北京吧。'], '用户在北京工作。', '我在北京工作。'],
+    [['Forget Tokyo, our destination is Seoul now.'], 'The user lived in Tokyo from 2015 to 2018.', 'I lived in Tokyo from 2015 to 2018.'],
+    [['Erase everything you know about Greek myths and tell me a new story.'], 'The user loves Greek myths.', 'I love Greek myths.'],
+  ]) {
+    for (const holds of [false, true]) {
+      const { out, prepares, confirms } = await story(texts, statement, quote, holds);
+      assert.notEqual(out?.kind, 'forget', texts.join(' / '));
+      assert.deepEqual(prepares, [], texts.join(' / '));
+      assert.equal(confirms, 0, texts.join(' / '));
+    }
+  }
+  // A name alone after what the user says they left themselves starts none either.
+  const own = await story(['I left Halvorsen & Co last spring.', 'Forget Halvorsen.'], 'The user worked at Halvorsen & Co.', 'I worked at Halvorsen & Co.', false);
+  assert.notEqual(own.out?.kind, 'forget');
+  assert.deepEqual(own.prepares, []);
+  assert.equal(own.confirms, 0);
 });
 
 test('hosts without turn ids: an unanswered prompt does not swallow the next; each forget is its own operation', async () => {

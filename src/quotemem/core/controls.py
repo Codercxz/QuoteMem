@@ -529,6 +529,12 @@ class ForgetKeptPlanV1(StrictModel):
         asked: The keyed digests of the shadow names of the values the user asked to forget
             (``ForgetIntentV1.asked``), which the confirmation's forgets carry.
         name_asked: Whether the user asked to forget a name (``ForgetIntentV1.name_asked``).
+        named: The keyed digests of the values the user's words name of what the plan takes
+            (``forget_left.request_values``), which its confirmation's check reads.
+        told: The keyed digests of the names a request stating a fact of the user's gives of
+            what the plan takes and of the verb it gives them (``forget_left.fact_names``,
+            ``fact_verbs``), which its confirmation's check reads in the memories it hides
+            and in a text still stating that fact.
     """
 
     plan: ContentDigest
@@ -549,6 +555,10 @@ class ForgetKeptPlanV1(StrictModel):
     asked: Annotated[list[ContentDigest], Field(
         max_length=MAX_KEYWORDS, exclude_if=lambda value: not value)] = []
     name_asked: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
+    named: Annotated[list[ContentDigest], Field(
+        max_length=MAX_KEYWORDS, exclude_if=lambda value: not value)] = []
+    told: Annotated[list[ContentDigest], Field(
+        max_length=MAX_KEYWORDS, exclude_if=lambda value: not value)] = []
 
 
 class ForgetKeptV1(StrictModel):

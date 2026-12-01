@@ -241,6 +241,44 @@ test('flusher: async Add: acknowledged batches are read again unchanged, the nex
   assert.ok(lines.some((l) => /pending .* read again in 1000 ms/.test(l)));
 });
 
+test('flusher: async Add: a batch queued while saved batches wait for their next read is sent '
+  + 'at once', async () => {
+  // fact 1 stays saved and pending for several reads (1 s, 2 s, 3 s apart);
+  // fact 2, queued by another process during the wait, goes out without
+  // waiting for fact 1's next read.
+  const reads = new Map();
+  const server = await serve({
+    '/memory/add': (body) => {
+      const n = (reads.get(body.request_id) ?? 0) + 1;
+      reads.set(body.request_id, n);
+      const waits = body.messages[0].content === 'fact 1' ? 4 : 2;
+      const { request_id: id, user_id: user, session_id: session } = body;
+      const pending = {
+        success: true, status: 'pending', request_id: id, user_id: user, session_id: session,
+      };
+      if (n < waits) return { status: 202, body: pending };
+      return { body: { success: true, outcome: { added: 1 } } };
+    },
+  });
+  const settings = await testSettings(server.url, newDir());
+  new DiskQueue(settings, memoryLog()).enqueue([addJob(settings, 'S', 1)]);
+  const run = runFlusher(settings, memoryLog());
+  // The first read came 1 s after the save; the next is due 2 s later.
+  await waitFor(() => server.of('/memory/add').length === 2, 3000, 'first read');
+  await sleep(200);
+  const queuedAt = Date.now();
+  new DiskQueue(settings, memoryLog()).enqueue([addJob(settings, 'S', 2)]);
+  const isFact2 = (r) => r.body.messages[0].content === 'fact 2';
+  await waitFor(() => server.of('/memory/add').some(isFact2), 3000, 'fact 2 sent');
+  const sent = server.of('/memory/add').find(isFact2).at;
+  assert.ok(sent - queuedAt < 600, `fact 2 went out ${sent - queuedAt} ms after it was queued`);
+  const fact1 = server.of('/memory/add').filter((r) => r.body.messages[0].content === 'fact 1');
+  assert.equal(fact1.length, 2, 'before fact 1 was read again');
+  assert.equal(await run, 'empty');
+  const fact1Reads = reads.get(addJob(settings, 'S', 1).request_id);
+  assert.equal(fact1Reads, 4, 'fact 1 was still read until stored');
+});
+
 test('flusher: async Add: a forget only the plugin reads (a retraction) waits until the batches before it are stored', async () => {
   // The ask is saved (202) and stored about 6 s later, as in live runs; the
   // service's in-chat check never reads "forget that I asked you for …", so
@@ -913,9 +951,20 @@ test('flusher: only one per state folder', async () => {
 });
 
 test('background flusher: a short-lived hook process queues and exits; the detached flusher sends', async () => {
-  const server = await serve({ '/memory/add': () => ({ delay: 300, body: { success: true } }) });
+  // Each send takes 1.5 s: a hook that waited for the three would take 4.5 s longer.
+  const server = await serve({ '/memory/add': () => ({ delay: 1500, body: { success: true } }) });
   const stateDir = newDir();
   const settings = await testSettings(server.url, stateDir);
+  const env = { QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_STATE_DIR: stateDir, QUOTEMEM_USER_ID: 'quei', HOME: root, USERPROFILE: root };
+  // What a hook process costs without the queue: loading the core and one
+  // background start of a program that exits at once (PowerShell's on Windows).
+  const baselineStarted = Date.now();
+  assert.equal(await runChild(`
+    import { resolveSettings, makeLog, spawnDetachedAsync } from ${JSON.stringify(coreUrl)};
+    const settings = resolveSettings({}, process.env);
+    await spawnDetachedAsync(process.execPath, ['-e', '0'], { label: 'quotemem test start', log: makeLog(settings, () => {}) });
+  `, env), 0);
+  const baselineMs = Date.now() - baselineStarted;
   // The hook process enqueues, starts the flusher several times and exits at once.
   const started = Date.now();
   const code = await runChild(`
@@ -924,10 +973,11 @@ test('background flusher: a short-lived hook process queues and exits; the detac
     const q = new DiskQueue(settings, makeLog(settings, () => {}));
     for (let i = 1; i <= 3; i += 1) q.enqueue(buildJobs(settings, 'test:BG', i, i, [{ role: 'user', content: 'background fact ' + i, timestamp: 1 }]));
     for (let i = 0; i < 4; i += 1) q.startFlusher();
-  `, { QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_STATE_DIR: stateDir, QUOTEMEM_USER_ID: 'quei', HOME: root, USERPROFILE: root });
+  `, env);
   assert.equal(code, 0);
-  assert.ok(Date.now() - started < 3000, 'the hook did not wait for the service');
-  await waitFor(() => server.of('/memory/add').length === 3, 8000, 'three batches sent by the background flusher');
+  const hookMs = Date.now() - started;
+  assert.ok(hookMs < baselineMs + 4000, `the hook did not wait for the service (${hookMs} ms; without the queue ${baselineMs} ms)`);
+  await waitFor(() => server.of('/memory/add').length === 3, 20_000, 'three batches sent by the background flusher');
   assert.deepEqual(server.of('/memory/add').map((r) => r.body.messages[0].content), ['background fact 1', 'background fact 2', 'background fact 3']);
   assert.equal(server.stats.maxInflight, 1, 'one flusher, one request at a time');
   const queue = new DiskQueue(settings, memoryLog());
@@ -1751,6 +1801,54 @@ test('tryLock: a stale lock is broken by one process at a time; a guard is remov
   assert.deepEqual(fs.readdirSync(path.dirname(file)), [], 'nothing left aside');
 });
 
+test('locks: a pid that a later process got is not the lock\'s owner; the owner and a process it handed the lock to keep it', { skip: process.platform === 'darwin' && 'macOS reads the pid only' }, async () => {
+  const file = path.join(tempDir(), 'reused.lock');
+  const host = os.hostname();
+  const boot = Date.now() - os.uptime() * 1000;
+  // A program started now has the pid the owner had (Windows gives pids again soon).
+  const later = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    // The owner started two minutes ago (on Linux: at another clock tick).
+    const owner = { host, boot, pid: later.pid, since: Date.now() - 120_000, ...(process.platform === 'linux' ? { ticks: 1 } : {}), nonce: 'gone', at: Date.now() - 120_000 };
+    fs.writeFileSync(file, JSON.stringify(owner));
+    // Not written for a while (Windows reads the start time only then), well within its stale time.
+    const quiet = () => { const at = new Date(Date.now() - 30_000); fs.utimesSync(file, at, at); };
+    quiet();
+    assert.equal(core.alive(later.pid), true);
+    assert.equal(lockHeld(file, { staleMs: 60_000 }), false, 'the process with that pid now is not the owner');
+    const taken = tryLock(file, { staleMs: 60_000 });
+    assert.ok(taken, 'taken over');
+    // A lock handed to a process this one started lives with that process.
+    assert.equal(core.handLock(taken, later.pid), true);
+    quiet();
+    assert.equal(lockHeld(file, { staleMs: 60_000 }), true, 'the process the lock was handed to holds it');
+    fs.rmSync(file);
+    // This process's own pid, in a record written long before it started.
+    const origin = Math.ceil(performance.timeOrigin);
+    assert.equal(core.ownerGone({ host, boot, pid: process.pid, since: origin - 60_000 }, process.pid, Date.now()), true);
+    assert.equal(core.ownerGone({ host, boot, pid: process.pid, since: origin }, process.pid, Date.now()), false);
+  } finally {
+    later.kill();
+  }
+  // The live owner in another process keeps its lock, however quiet.
+  const signal = `${file}.taken`;
+  const holder = runChild(`
+    import fs from 'node:fs';
+    import { tryLock, releaseLock } from ${JSON.stringify(coreUrl)};
+    const h = tryLock(${JSON.stringify(file)}, { staleMs: 60_000 });
+    if (!h) process.exit(3);
+    fs.writeFileSync(${JSON.stringify(signal)}, '');
+    await new Promise((r) => setTimeout(r, 8000));
+    releaseLock(h);
+  `);
+  await waitFor(() => fs.existsSync(signal), 8000, 'the other process to take the lock');
+  const at = new Date(Date.now() - 30_000);
+  fs.utimesSync(file, at, at);
+  assert.equal(lockHeld(file, { staleMs: 60_000 }), true, 'a live owner keeps its lock');
+  assert.equal(tryLock(file, { staleMs: 60_000 }), null);
+  assert.equal(await holder, 0);
+});
+
 test('tryLock: processes that take, release and read one lock at once never fail', async () => {
   // On Windows a lock file just released stays, pending delete, while
   // another process reads it, and a create meanwhile is refused for a moment.
@@ -1778,21 +1876,34 @@ test('writeFileAtomic: processes that read and replace one file at once all succ
   const dir = tempDir();
   const file = path.join(dir, 'handed.lock');
   fs.writeFileSync(file, '{}');
-  const script = `const { writeFileAtomic } = await import(${JSON.stringify(pathToFileURL(path.join(CORE, 'lock.mjs')).href)});
+  // Each process reads the file as every QuoteMem process does (readJson,
+  // which waits out a moment when Windows refuses the read), then replaces
+  // it. It prints what failed: the read (with the code a plain read then
+  // gets) or the write (with its code), at most 5 of each kind.
+  const script = `const { readJson, writeFileAtomic } = await import(${JSON.stringify(pathToFileURL(path.join(CORE, 'lock.mjs')).href)});
 const fs = await import('node:fs');
 const file = process.argv[1];
-let failed = 0;
+const failed = {};
+const note = (what) => { failed[what] = (failed[what] ?? 0) + 1; };
 for (const end = Date.now() + 1500; Date.now() < end;) {
-  try { JSON.parse(fs.readFileSync(file, 'utf8')); writeFileAtomic(file, JSON.stringify({ pid: process.pid })); } catch { failed += 1; }
+  if (readJson(file) === null) {
+    let code = 'unparsed';
+    try { JSON.parse(fs.readFileSync(file, 'utf8')); code = 'read again'; } catch (error) { code = error.code ?? error.name; }
+    note('read ' + code);
+    continue;
+  }
+  try { writeFileAtomic(file, JSON.stringify({ pid: process.pid })); } catch (error) { note('writeFileAtomic ' + (error.code ?? error.name)); }
 }
-console.log(failed);`;
+console.log(JSON.stringify(failed));`;
   const failures = await Promise.all(Array.from({ length: 3 }, () => new Promise((resolve) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, file], { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
+    let err = '';
     child.stdout.on('data', (d) => { out += d; });
-    child.on('exit', () => resolve(out.trim()));
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('exit', (code) => resolve(code === 0 ? out.trim() : `exit ${code}: ${err.trim().slice(0, 300)}`));
   })));
-  assert.deepEqual(failures, ['0', '0', '0']);
+  assert.deepEqual(failures, ['{}', '{}', '{}'], `failed operations per process: ${failures.join(' | ')}`);
   assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith('.tmp')), [], 'no temporary file left');
 });
 

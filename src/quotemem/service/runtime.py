@@ -267,6 +267,9 @@ class _Reception(AddService):
     """Carries out the completed Add's in-chat forget requests when the policy names a rule."""
     followups: AddFollowups | None = None
     """Completes acknowledged Adds in the background (interactive concurrency, a plugin's)."""
+    warm: Callable[[str], None] | None = None
+    """Builds what the user's next Search reads from its changed scope, once an Add is
+    stored (``api/bench_search.SearchUseCase.warm``)."""
 
     @contextmanager
     def add_reception(self, request: AddRequestV1) -> Iterator[AddDispatch]:
@@ -304,6 +307,13 @@ class _Reception(AddService):
                 # The frozen receipt keeps its counts; the answer reports what stays.
                 outcome = outcome.model_copy(
                     update={"added": max(0, outcome.added - forgets.taken)})
+        # Before the Add answers: a Search right after it reads the new view of the
+        # scope, and finds its corpora and scope reading built.
+        if self.warm is not None:
+            try:
+                self.warm(request.user_id)
+            except Exception:  # noqa: BLE001 - the next Search builds what is missing
+                pass
         return replace(receipt, outcome=outcome)
 
 
@@ -658,6 +668,7 @@ class BenchRuntime:
                 profile="bench", clock=self._clock_ms,
             )
             reception.controller = controller
+            reception.warm = search.warm
             application = _FollowedService(
                 reception, search=controller.search, lifetime=self._lifetime)
             if published:

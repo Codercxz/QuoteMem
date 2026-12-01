@@ -31,8 +31,32 @@ never a correction of the head. A head is reworded when, at the round's pin:
   descriptor that precedes it ("The user's cat sleeps on the windowsill all day.") or
   becomes "the" and the entity's broad type where a noun phrase can stand. So the head's
   own quotes still support it, and forgetting or erasing the correction leaves it readable;
+  where neither applies and the name reads as the renamed one there
+  (`core.descriptor_repair.repaired_statement`), the name becomes the renamed entity's
+  possessive description (`core.descriptor_repair.relational_descriptor`: "The user's
+  coworker is moving to the design team.", "The user rode the user's horse at the farm."),
+  and the commit adds the correction's own words for that description to the head's quotes
+  as it cuts the old name out of them (``store.component_commit``);
 - neither a tombstone of its primary nor another current head holds the reworded
   statement, so a forgotten statement is never written back and no copy appears.
+
+A correction of a name is read from the correction's statement ("is named NEW, not OLD",
+or "is NEW, not OLD" when both values are names and the correction names its entity NEW),
+or else from the names themselves: the correction names an entity NEW and the head it
+revises gave that entity OLD, which it no longer gives. Only a write the review settles as
+a correction is read by its two names or by its names alone, and only such a write rewords
+a head with the renamed entity's possessive description. So an update such as "Tom left.
+Jim is my manager now, not Tom." rewords no head as a change of a name. The renamed entity
+is the one a naming head the correction changes gives OLD, or else the one the correction
+names NEW.
+Only heads that anchor the renamed entity, or that the correction's write links, are
+reworded: a head that states OLD without that anchor keeps its words, since OLD may name a
+place, a business or someone else there ("The user moved to Austin.", "Joe's never
+disappoints."). A head whose
+naming annotation gives OLD to the renamed entity in a statement that only identifies it
+there ("The user and the user's friend Raj play chess.") is reworded like any other and
+loses that annotation; a head that states
+the name itself (after a naming verb, or "Raj is the user's friend.") is not.
 
 A naming head can also state a relationship: "Avery's spouse is named Rowan." beside
 "Avery is married to Rowan.", both quoted from "I am married to Rowan". A change ends
@@ -75,15 +99,18 @@ from quotemem.core.descriptor_repair import (
     kind_assertion,
     kind_change,
     named_kinds,
+    relational_descriptor,
     repaired_keywords,
     repaired_statement,
 )
-from quotemem.core.entities import MemorySnapshotV2, PositionKey, QuoteSpanV1
+from quotemem.core.entities import USER, MemorySnapshotV2, PositionKey, QuoteSpanV1
 from quotemem.core.errors import QuoteMemError
+from quotemem.core.replaced_names import shows_whom, whom
 from quotemem.core.resolution import ResolutionPlanV1, WriteV1
 from quotemem.core.semantic_embedding import StatementEmbeddingV1
 from quotemem.core.statement import (
     canonical_statement,
+    is_name,
     name_norm,
     statement_digest,
     token_contained,
@@ -113,6 +140,8 @@ class PlannedRepairV1:
     statement_digest: str
     statement: str
     keywords: tuple[str, ...]
+    replaced: str | None = None
+    description: str | None = None
 
 
 def _touched(write: WriteV1) -> set[str]:
@@ -162,6 +191,70 @@ def _renamed(view: AddReadView, write: WriteV1, change: DescriptorChangeV1) -> s
              for annotation in record.head.snapshot.naming
              if annotation.name_kind == "name" and name_norm(annotation.name) == old}
     return found.pop() if len(found) == 1 else None
+
+
+def _named_new(member: ComponentMemberV1, name: str) -> set[str]:
+    """The entities, other than the user, the member's naming annotations give ``name``."""
+    anchors = member.resolution.anchors
+    return {anchor for slot, called, kind in member.naming
+            if kind == "name" and name_norm(called) == name_norm(name) and slot < len(anchors)
+            and (anchor := anchors[slot]) is not None and anchor != USER}
+
+
+def _as_rename(change: DescriptorChangeV1, member: ComponentMemberV1) -> DescriptorChangeV1:
+    """A copular change of two names ("The user's manager is Jim, not Tom.") read as a name
+    change when the member names an entity with the new one."""
+    if change.naming or not (is_name(change.old) and is_name(change.new)) or not _named_new(
+            member, change.new):
+        return change
+    return replace(change, naming=True)
+
+
+def _naming_change(view: AddReadView, write: WriteV1,
+                   member: ComponentMemberV1) -> DescriptorChangeV1 | None:
+    """The name change a correction makes by its names alone ("The user's manager is named
+    Ben." revising "The user's manager is named Tom."): the member gives one entity a new
+    name, and the head it revises gave that entity exactly one name, which the member does
+    not give it. None for any other write."""
+    if write.form != "revise" or write.reason != "correction" or write.target is None:
+        return None
+    record = view.memory(write.target)
+    if record is None:
+        return None
+    given = {(slot, name_norm(called)) for slot, called, kind in member.naming
+             if kind != "former"}
+    for slot, called, kind in member.naming:
+        anchors = member.resolution.anchors
+        entity = anchors[slot] if slot < len(anchors) else None
+        if kind != "name" or entity is None or entity == USER:
+            continue
+        old = {annotation.name for annotation in record.head.snapshot.naming
+               if annotation.entity_id == entity and annotation.name_kind == "name"
+               and (slot, name_norm(annotation.name)) not in given}
+        if len(old) == 1:
+            (replaced,) = old
+            if name_norm(replaced) != name_norm(called) and not token_contained(
+                    replaced, called) and not token_contained(called, replaced):
+                return DescriptorChangeV1(old=replaced, new=called, naming=True)
+    return None
+
+
+def _told_ties(view: AddReadView, write: WriteV1, description: str) -> bool:
+    """Whether a quote of the write shows the person or animal word a possessive
+    description names its entity by ("my coworker" for "the user's coworker", "我姐姐" for
+    "the user's older sister"; `core.replaced_names.shows_whom`)."""
+    if not whom(description):
+        return False
+    for group in write.groups:
+        for span in group:
+            part = view.evidence(span.evidence_id)
+            if part is None:
+                continue
+            data = part.text.encode("utf-8")
+            text = data[span.byte_start - part.byte_start:span.byte_end - part.byte_start]
+            if shows_whom(description, text.decode("utf-8", errors="ignore")):
+                return True
+    return False
 
 
 def _named_elsewhere(view: AddReadView, anchors: Sequence[str], entity: str, old: str) -> bool:
@@ -337,7 +430,8 @@ def _relationship_heads(view: AddReadView, replaced: Sequence[MemorySnapshotV2],
 
 def plan_repairs(
     plan: ResolutionPlanV1, members: Mapping[PositionKey, ComponentMemberV1],
-    view: AddReadView,
+    view: AddReadView, *, renames: bool = False,
+    renamed_out: dict[PositionKey, tuple[str, str]] | None = None,
 ) -> tuple[PlannedRepairV1, ...]:
     """Plan every descriptor rewording of one round's components, in commit order.
 
@@ -345,6 +439,12 @@ def plan_repairs(
         plan (ResolutionPlanV1): The round's resolution.
         members (Mapping[PositionKey, ComponentMemberV1]): Its component members.
         view (AddReadView): The round's pin.
+        renames (bool): The ``agent`` release's name changes, for a write the review settles
+            as a correction: a correction stated as an explicit contrast, a name change read
+            from the names alone, the renamed entity the correction names, and the
+            possessive description (the module docstring).
+        renamed_out: Filled, with ``renames``, by such a member: the ``(entity, old name)``
+            its name change replaces.
 
     Returns:
         tuple[PlannedRepairV1, ...]: The rewordings by component, then member in
@@ -377,8 +477,16 @@ def plan_repairs(
             statement = str(content["statement"])
             if any(_quoted_turn(view, span) for group in write.groups for span in group):
                 continue
+            # The agent release's name changes apply only to a write the review settles as a
+            # correction.
+            rename = renames and write.reason == "correction"
+            correcting = member.correction_requested or (rename and member.explicit_correction)
             change = (descriptor_change(statement) or _kind_from_heads(
-                view, statement, own, contradicted)) if member.correction_requested else None
+                view, statement, own, contradicted)) if correcting else None
+            if rename and change is not None:
+                change = _as_rename(change, member)
+            elif rename and correcting:
+                change = _naming_change(view, write, member)
             if change is None:
                 # A naming head that names an entity by the relationship a fact this write
                 # ends states (quoted from its words), and one a correction contradicts
@@ -403,6 +511,10 @@ def plan_repairs(
             candidates = {memory_id: own for memory_id in contradicted
                           if touches.get(memory_id) == 1}
             renamed = _renamed(view, write, change) if change.naming else None
+            if renamed is None and rename and change.naming:
+                named = _named_new(member, change.new)
+                renamed = named.pop() if len(named) == 1 else None
+            relational = None
             if renamed is not None:
                 old = name_norm(change.old)
                 candidates |= {
@@ -412,6 +524,14 @@ def plan_repairs(
                     and renamed in record.head.snapshot.anchors
                     and not _named_elsewhere(view, record.head.snapshot.anchors, renamed, old)
                 }
+                if rename:
+                    revised = view.memory(write.target) if write.target is not None else None
+                    relational = relational_descriptor([statement] + (
+                        [] if revised is None else [revised.head.snapshot.statement]), change)
+                    if relational is not None and not _told_ties(view, write, relational):
+                        relational = None
+                    if renamed_out is not None:
+                        renamed_out[key] = (renamed, change.old)
             if not change.naming:
                 for record in view.heads():
                     if record.memory_id in candidates or touches.get(record.memory_id):
@@ -435,9 +555,15 @@ def plan_repairs(
                     descriptor = _generic(view, own, change)
                 if descriptor is None and not change.naming:
                     continue
+                names = [entry.name for entry in head.naming]
+                if relational is not None and renamed is not None:
+                    # The old name the head gives the renamed entity goes with the wording.
+                    names = [entry.name for entry in head.naming if not (
+                        entry.entity_id == renamed
+                        and name_norm(entry.name) == name_norm(change.old))]
                 statement = repaired_statement(
-                    head.statement, change, names=[entry.name for entry in head.naming],
-                    descriptor=descriptor)
+                    head.statement, change, names=names, descriptor=descriptor,
+                    relational=relational)
                 if statement is None:
                     continue
                 digest = statement_digest(statement)
@@ -449,6 +575,10 @@ def plan_repairs(
                     position_key=key, memory_id=memory_id,
                     statement_digest=head.statement_digest, statement=statement,
                     keywords=repaired_keywords(head.keywords, change, descriptor=descriptor),
+                    replaced=change.old if rename and change.naming else None,
+                    description=relational if relational is not None and token_contained(
+                        relational, statement) and not token_contained(
+                        relational, head.statement) else None,
                 ))
     return tuple(planned)
 
@@ -456,7 +586,7 @@ def plan_repairs(
 def prepare_repairs(
     plan: ResolutionPlanV1, members: Mapping[PositionKey, ComponentMemberV1],
     view: AddReadView, *, owner: OwnerEmbedding, provider: EmbeddingProvider,
-    store: BatchStore, reader: LogicalReader,
+    store: BatchStore, reader: LogicalReader, renames: bool = False,
 ) -> dict[PositionKey, ComponentMemberV1]:
     """Attach each committing correction's planned repairs with their vectors.
 
@@ -468,6 +598,7 @@ def prepare_repairs(
         provider (EmbeddingProvider): The workspace's single embedder.
         store (BatchStore): The Writer, which keeps the create-once batches.
         reader (LogicalReader): Reads a stored batch by its reference.
+        renames (bool): As `plan_repairs`.
 
     Returns:
         dict[PositionKey, ComponentMemberV1]: Every member; a correction with repairs
@@ -477,7 +608,10 @@ def prepare_repairs(
         QuoteMemError: ``binding_mismatch`` when a stored batch does not hold the vector
             its entry names; or as `embed_texts`.
     """
-    planned = plan_repairs(plan, members, view)
+    renamed: dict[PositionKey, tuple[str, str]] = {}
+    planned = plan_repairs(plan, members, view, renames=renames, renamed_out=renamed)
+    members = {key: member if key not in renamed else replace(member, renamed=(renamed[key],))
+               for key, member in members.items()}
     if not planned:
         return dict(members)
     located = embed_texts(
@@ -495,7 +629,8 @@ def prepare_repairs(
             memory_id=repair.memory_id, statement_digest=repair.statement_digest,
             statement=repair.statement, keywords=repair.keywords,
             embedding=tuple(entry.vector), embedding_space=batch.embedding_space,
-            embedding_input_digest=entry.input_digest,
+            embedding_input_digest=entry.input_digest, replaced=repair.replaced,
+            description=repair.description,
         ))
     return {key: replace(member, repairs=tuple(repairs.get(key, ())))
             for key, member in members.items()}

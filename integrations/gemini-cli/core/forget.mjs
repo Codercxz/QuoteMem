@@ -28,6 +28,10 @@
 // forgets only what comes before the replacement, which stays in the turn and
 // is stored as usual (replaces()). Any other clause after it ("forget that I'm
 // pregnant, I'm currently in my second trimester") is forgotten with it.
+// A labelled value without "my" or 我 is a request too, and so is a name or a
+// value with more said ("forget the code 4417", "drop Quillon from your
+// memory", "forget Oriel, she's not my therapist anymore", 忘掉门禁码6628): see
+// "Plain requests" below.
 //
 // A bare "don't remember …" or "never remember …" with a plain noun phrase
 // and nothing else that asks is not read: without "I" it is as often the
@@ -105,15 +109,23 @@ const CLOSING = /\b(?:please|pls|plz|thanks|thank you|thx)[^\p{L}\p{N}]*$/iu;
 const PLEASE = /\b(?:please|pls|plz)[^\p{L}\p{N}]*$/iu;
 const EMPHASIS = /\b(?:NOT|DON'?T|NEVER)\b/;
 const RECALL = /\b(?:remind me|tell me|can you|could you|would you|do you|help|how|huh|list (?:it|them)|look (?:it|that) up|what(?:'s| is| was| are| were)|tbh|lol|sorry|idk|either)\b/i;
-const RECORD = new RegExp(String.raw`^${W}*${OPENER}${POLITE}(?<verb>(?:(?:do not|don't|dont|never) (?:keep|store|save|record|retain))|stop (?:keeping|storing|saving|recording)|remove|delete|erase|wipe|clear|drop|purge)\s+(?<object>.+?)\s+(?:in|into|to|from|out of) ${MEMORY}\b${W}*(?<rest>.*)$`, 'isu');
+const RECORD = new RegExp(String.raw`^${W}*${OPENER}${POLITE}(?<verb>(?:(?:do not|don't|dont|never) (?:keep|store|save|record|retain))|stop (?:keeping|storing|saving|recording)|remove|delete|erase|wipe|clear|drop|purge)\s+(?<object>\S.*?)(?<!\s)\s+(?:in|into|to|from|out of) ${MEMORY}\b${W}*(?<rest>.*)$`, 'isu');
+// "Delete everything you know about Marisol Vega": what the assistant knows names the memory, but
+// the object is a strong one or a given name alone, as after "everything about" (plainObject), or
+// a fact of the user's named in what it is about ("… about my ex"; english()).
+const DELETE_KNOWN = new RegExp(String.raw`^${W}*${OPENER}${POLITE}(?<verb>remove|delete|erase|wipe|clear|drop|purge)\s+(?<object>(?:everything|anything|all|whatever)\s+(?:that\s+)?you\s+(?:know|knew|remember|have\s+(?:stored|saved|learned|noted|recorded)|stored|saved|learned|noted|recorded)\s+(?:about|on|regarding)\s+\S.*)$`, 'isu');
+// "In your memory, forget my address.", "From your memory, remove my phone number.": the memory
+// named before the request, read as "forget my address from your memory" (said once or more).
+const LEAD_MEMORY = new RegExp(String.raw`^${W}*(?:(?:in|from|out of)\s+${MEMORY}\s*[,:;—–-]\s*)+(?=\S)`, 'iu');
 const SPEAKER = /\b(?:i|i'm|i've|i'd|i'll|me|my|mine|myself)\b/i;
 const NAMES_MEMORY = new RegExp(String.raw`\b(?:from|in|into|out of) ${MEMORY}\b`, 'i');
-const TRAILING_MEMORY = new RegExp(String.raw`\s*,?\s*(?:from|out of|in) ${MEMORY}${W}*$`, 'iu');
+// A run of spaces is tried once, from its start (as in CLAUSE and TRAILING below).
+const TRAILING_MEMORY = new RegExp(String.raw`(?<!\s)\s*(?:,\s*)?(?:from|out of|in) ${MEMORY}${W}*$`, 'iu');
 // What ends a request's object besides its words: punctuation and spaces, but never a +, #
 // or % ("C++", "C#", "50%"): "forget C++" is not "forget C". As the service reads it, a
 // detached one stays too, with any courtesy word before it.
 const TAIL = String.raw`[^\p{L}\p{N}_+#%]`;
-const TRAILING = new RegExp(String.raw`(?:[\s,]+(?:please|pls|plz|for me|thanks|thank you|thx))*${TAIL}*$`, 'iu');
+const TRAILING = new RegExp(String.raw`(?:(?<![\s,])(?:[\s,]+(?:please|pls|plz|for me|thanks|thank you|thx))+|(?<!${TAIL}))${TAIL}*$`, 'iu');
 const DISMISSAL = new RegExp(String.raw`^(?:about )?(?:it|this|that|them|everything)\b(?:${W}*$|\s*[,—–-].*$)`, 'isu');
 const RETRACTION = /^(?:that |what )?i (?:just |ever )?asked\b/i;
 // What a retraction names, after "I asked (you)": at least two content words.
@@ -152,7 +164,7 @@ const REFERENCE = new RegExp(String.raw`^(?:(?:it|this|that|those|these)(?: info
 // Instructions, plans and code are not facts about the user: "forget my
 // previous instructions" or "forget the approach I suggested" asks for
 // another way of working, not for a memory to be deleted.
-const NOT_A_FACT = /^(?:(?:my|our|your|the|all|any|these|those|this|that)\s+)?(?:(?:previous|prior|earlier|last|above|old|original|initial|first|current|other|whole|entire)\s+)*(?:instructions?|approach(?:es)?|suggestions?|plans?|prompts?|ideas?|requests?|directions?|rules?|commands?|steps?|tasks?|attempts?|drafts?|versions?|changes?|edits?|code|solutions?|guidelines?|context|implementations?|designs?|branch(?:es)?|functions?|query|queries|scripts?|schemas?|prs?|pull requests?|commits?)\b/i;
+const NOT_A_FACT = /^(?:(?:my|our|your|the|all|any|these|those|this|that)\s+)?(?:(?:previous|prior|earlier|last|above|old|original|initial|first|current|other|whole|entire)\s+)*(?:instructions?|approach(?:es)?|suggestions?|plans?|prompts?|ideas?|requests?|directions?|rules?|commands?|steps?|tasks?|attempts?|drafts?|versions?|changes?|edits?|code(?!\s+(?:names?|\d{4,})$)|solutions?|guidelines?|context|implementations?|designs?|branch(?:es)?|functions?|query|queries|scripts?|schemas?|prs?|pull requests?|commits?)\b/i;
 // The same in Chinese ("忘掉我的代码，重新开始").
 const ZH_NOT_A_FACT = /^我们?的(?:代码|方案|分支|实现|函数|脚本|提交|查询|架构|改动|修改|草稿|接口|PR)/u;
 // What was said, as a whole ("my questions", "that stuff", "our chats"), is
@@ -183,7 +195,7 @@ const ZH_RESET = /^\P{L}*(?:那|好|好吧|那就|行)?(?:我们|咱们)?(?:重�
 const ZH_SAID_RESET = /^(?:我们|咱们)(?:之前|刚才|上次|昨天|今天|刚刚)?(?:聊|说|讨论|谈)(?:过|了)?的(?:东西|内容|事情?|话|那些|这些)?$/u;
 const SAID_WHOLE = /^(?:(?:my|our|your|the|all|any|these|those|this|that)\s+){0,2}(?:(?:previous|prior|earlier|last|above|old|other|whole|entire|little|stupid|silly|dumb)\s+)*(?:questions?|messages?|answers?|responses?|replies|stuff|things|mistakes?|chats?|conversations?|discussions?)$/i;
 const TOLD = /^(?:the|that|this|any|all|those|these)\s+(?:detail|details|fact|facts|information|info|preference|preferences|memory|memories|thing|things|part|stuff|bit)\s+(?:about|that|of|regarding|concerning|on)\b/i;
-const CLAUSE = /\s*[,;:—–]\s*|\s+-\s+/;
+const CLAUSE = /(?:(?<!\s)\s+)?[,;:—–]\s*|(?<!\s)\s+-\s+/;
 const KNOWN = /^(?:that\s+)?you(?:'ve| have)?\s+(?:remember(?:ed)?|know|knew|noted|learned|stored|saved)\s+(?:that\s+|about\s+)?/i;
 const SUBJECT_THAT = /^that\s+(?=(?:i|i'm|i've|i'd|my|me|we|our|it's|it|there)\b)/i;
 // Forms only the plugin reads (inChat false). A fact about "we" or "our"
@@ -267,7 +279,7 @@ const SUBORDINATE = /^(?:that\s+)?(?:when|if|because|since|although|though|while
 const CLAUSES = new RegExp(CLAUSE.source, 'g');
 
 const ZH = new RegExp(String.raw`^${W}*(?:请|麻烦|能不能|可以)?(?:你)?(?:帮我)?(?:(?<verb>忘记|忘掉|(?:不要|别|不用)(?:再)?(?:记住|记得|记录|保存|记(?![错混反岔乱])))(?<object>.*)|(?:删除|删掉|清除)(?<deleted>.*?)(?:的)?(?:记忆|记录))${W}*$`, 'su');
-const ZH_BA = new RegExp(String.raw`^${W}*(?:请|麻烦)?(?:你)?(?:帮我)?把(?<object>.+?)(?:给)?(?<verb>忘掉|忘记|忘了|删掉|删除|清除)(?:吧|啊|哈|呢|掉)?(?:[，,]\s*(?<rest>[^，,].*?))?${W}*$`, 'su');
+const ZH_BA = new RegExp(String.raw`^${W}*(?:请|麻烦)?(?:你)?(?:能不能|可不可以|能否)?(?:帮我)?把(?<object>.+?)(?:给)?(?<verb>忘掉|忘记|忘了|删掉|删除|清除)(?:吧|啊|哈|呢|掉)?(?:[，,]\s*(?<rest>[^，,].*?))?${W}*$`, 'su');
 const ZH_EDGES = ' \t，,：:。！？.!?；;、';
 const ZH_REFERENCE = /^我?(?:刚才|刚刚|之前|前面|上面|方才)?(?:说|讲|提|写|告诉你)(?:过)?的(?:话|内容|那些|这些|事|东西|那句话?|这句话?)?$/;
 // "忘掉我刚才问的" without what was asked: never mind the question.
@@ -295,6 +307,7 @@ const ZH_PARTICLES = /(?:吧|啊|呀|哈|呢)+$/u;
 // sentence-final 了 is ordinary Chinese.
 const ZH_POLITE = /^\P{L}*(?:请|麻烦|能不能|可以|帮我)/u;
 const ZH_FORGOT = /^忘记$/u;
+const ZH_FORGOT_END = /了[^\p{L}\p{N}]*$/u;
 const ZH_FORGOT_NP = /^(?:[^，,。；;！？!?]*的\p{Script=Han}{1,6}|我们?家\p{Script=Han}{0,6})了(?:吗|吧|呢|怎么办)?$/u;
 const ZH_YOU_FORGOT = /^\P{L}*你(?:(?:也|又|还|都|已经|是不是|是否|是|真的|竟然)(?:忘记|忘掉|忘了)|忘了)/u;
 const ZH_YOU_ASKED = /^\P{L}*你(?:忘记|忘掉)/u;
@@ -302,9 +315,18 @@ const ZH_ASKED_END = /了(?:吗|没有?)\P{L}*$/u;
 const ZH_GUESS_END = /了吧\P{L}*$/u;
 // "忘了我的地址吧": a request (忘了带钥匙 is not one); "你能不能别记住…".
 const ZH_LE = new RegExp(String.raw`^${W}*(?:请|麻烦)?(?:帮我)?忘了(?<object>.+?)吧${W}*$`, 'su');
+// "请你忘了顾言": 请 or 麻烦 asks without 吧.
+const ZH_LE_POLITE = new RegExp(String.raw`^${W}*(?:请|麻烦)(?:你)?(?:帮我)?忘了(?<object>[^，,。；;！？!?]+?)${W}*$`, 'su');
 const ZH_ASK = /^\s*你(?:能不能|可不可以|能否)(?=别|不要|不用|忘|把|删)/u;
-// "你可以忘掉我的生日吗" asks; "你可以忘掉我的生日" may only allow it.
-const ZH_ASK_KEYI = /^\s*你可以(?=别|不要|不用|忘掉|忘记|把|删)/u;
+// "你可以忘掉我的生日吗", "能把许嘉禾忘掉吗" ask; "你可以忘掉我的生日" may only allow it.
+const ZH_ASK_KEYI = /^\s*你?(?:可以|能)(?:帮我)?(?=别|不要|不用|忘掉|忘记|把|删)/u;
+// "我想让你忘掉沈北辰", "我希望你忘掉…": the user's wish that the assistant forget (not
+// "我想忘掉…", the user's own).
+const ZH_WANT_YOU = /^\s*我(?:想|希望|要|需要|想要)(?:让|请)?你(?:帮我)?(?=别|不要|不用|忘掉|忘记|忘了|把|删)/u;
+// "我不想让你记住我的病史": as "请不要记住我的病史".
+const ZH_WANT_NOT = /^\s*我不(?:想|希望|要|愿意)(?:让)?你(?:再)?(?=记住|记得|记录|保存)/u;
+// "唐一帆这个人你忘掉吧", "张伟你忘掉吧": a name or a value before 你忘掉 (plainZh, strict).
+const ZH_TOPIC = new RegExp(String.raw`^${W}*(?<object>[^，,。；;！？!?你我]{2,16}?)(?<label>这个人|这个名字|这个号码|这个地址)?你(?:就|帮我)?(?:忘掉|忘记)吧?${W}*$`, 'su');
 const ZH_MA_END = /吗(?=[^\p{L}\p{N}]*$)/u;
 // 删掉, 删除 or 清除 asks to forget only what is named as a memory ("删除关于我
 // 生日的记忆", "把你记住的我的地址删掉"), never work ("把我的分支删掉",
@@ -333,7 +355,1070 @@ const ZH_RENAMED = /^(?:(?:我|它|他|她)们?(?:现在|如今)(?:改)?叫|(?:�
 const ZH_BOUNDARY = /[，,；;、]/u;
 const ZH_CONTINUES = /以前|旧|原来|原先|之前|从前|曾经|但|因为|由于|所以|而且|不过|可是|然后|并且|和|跟|一起|为了|还|也|不是/u;
 const ZH_SUBORDINATE = /^(?:当|如果|要是|因为|虽然|自从)/u;
-const ZH_CLAUSES = /\s*[，,；;]\s*/gu;
+const ZH_CLAUSES = /(?:(?<!\s)\s+)?[，,；;]\s*/gu;
+
+// Plain requests: a labelled value, or a name or a value with more said,
+// without "my" or 我 ("forget the code 4417", "forget the old gate code",
+// "forget the door code 1745", "drop Quillon from your memory", "forget Oriel,
+// she's not my therapist anymore", "I broke up with Jonah. Forget Jonah.",
+// 忘掉门禁码6628, 忘掉那个叫顾北的人). Only the plugin reads them (inChat false). The message
+// itself names the value, and the service stores it as it stores any message
+// it reads no request in, so each is marked ownTurn: its forget runs again
+// after the message's own batch is stored. In English the object is the whole
+// clause and is one of (plainObject):
+// - "the old (previous, former) <a value or a person of the user's life>"
+//   (OLD_STRONG: "the old gate code", "the previous landlord", "the former
+//   address on Elm Court"; never "the old school" or "the old config");
+// - "the number …", "the code …", "the address …" before a value or a name,
+//   and a kind of code or number before its value ("the door code 1745"; not
+//   "the error code 1045": PLAIN_KIND_NOT); "the old <a name or a number of
+//   code or work>" is none ("the old variable name", "the old port number":
+//   CODE_NOUN); "the name …" or "the word …" only with more said (NAME_LABEL);
+// - after "everything (anything, all, what you know) about", or "delete
+//   everything you know about", one of these.
+// A name or a value alone is the object only with more said: the memory
+// named, "delete everything you know about" (`more`), a clause or the next
+// sentence that says it was the user's own (ownChange below); never after words
+// that only say the user left it ("I broke up with Jonah. Forget Jonah.":
+// laterRequest). Alone it is none ("Forget Greta
+// Olsen.", "Forget Dr. Okafor.", "Forget all about Odalys.", "Forget the
+// Halberd Choir.", "Forget 4417.", "Forget A100.", "Forget 10 Downing
+// Street."): a famous person, a character, a place, a brand or a product is
+// dropped from the talk as often. After "delete everything you know about", a
+// strong object may also be:
+// - a value: a number of four digits or more (three after a label) that is
+//   not a year, a common port, a date, an IP address, a version, nor a round
+//   or a repeated number (PLAIN_NOT_VALUE), a code such as "221B" or "A12345",
+//   an email, a house number and a street;
+// - a person's name (strongName): two or three words in title case that
+//   start with a given name on a fixed list ("Greta Olsen", "Anneke de
+//   Vries"; GIVEN) or a title and a name ("Dr. Okafor", "Aunt Rosa"); never
+//   a software or a service (PLAIN_TECH), a day, a month, a language, a
+//   pronoun or a word such as "Mom" or "Chapter" (PLAIN_STOP), a word in
+//   capitals ("TODO"), words that end as a place, a firm, a work or a product
+//   do on fixed lists (THING_TAIL, THING_TAIL_MORE, PLACE_TAIL, PLACE_HEAD,
+//   THING_HEAD), nor a famous person, character or brand on a fixed list
+//   ("Taylor Swift", "Dr. Pepper", "Captain America": FAMOUS_EN);
+// - "the <a name> <a home or a group>" ("the Oakridge apartment", "the
+//   Glasswing club"), a group named by what it is ("the Halberd Choir"), and
+//   after "everything about" a given name alone ("everything about Odalys";
+//   not "all about Paris": GIVEN_ALSO_THING).
+// With the memory named, or a clause or the next sentence that says it was
+// the user's own, any other words in title case are the object too ("drop
+// Quillon from your memory"; with the memory named one or two words in lower
+// case are a name too: "drop marisol from your memory"). "forget Redux" and "forget
+// Tokyo" are none. A plain request on a line quoted with ">" is none.
+// In Chinese (plainZh) see ZH_PLAIN_STOP below.
+// A clause after the object keeps it a request only when it tells what
+// changed (factAfter: "forget the door code 1745, it changed", "forget Oriel,
+// she's not my therapist anymore"); the statement is the object alone. A name
+// or a value alone needs a clause or a next sentence that says it was the
+// user's own (ownChange): it is no longer, or was, "my …" ("forget Oriel,
+// she's not my therapist anymore", "Please forget Elspeth. She was my
+// neighbour."), or such a person, place or value of the user's is another now
+// ("forget 7731, my door code is 2208 now"; not a plan or a favourite: "Forget
+// Tokyo, our destination is Seoul now."). A change told in the third person
+// ("forget Tarrant, he moved away", "Forget Messi. He left Barcelona.") or by
+// the user alone ("forget Tokyo, I moved to Osaka") tells nothing of the name:
+// a famous person, a place or a brand is dropped so as often. Any other
+// clause makes it no request: an instruction ("forget Python, use Rust"), an
+// opinion ("forget London, it's too expensive"), a plan ("forget Paris,
+// let's do Rome", "forget Rome, I'm not going now"), where someone is today
+// ("forget Kevin, he left early"). So does such a next sentence
+// (plainNextOk): "Forget London. It's too expensive." A request in the last
+// clause of a sentence, or in the sentence after it, counts after words in the
+// first person that tell the user moved, left, quit or broke up (laterRequest):
+// a strong object or a request about the user's own needs nothing more ("I
+// moved, so forget my old address", 我搬家了，忘掉我的旧地址); a name or a value
+// alone does not ("I broke up with Jonah. Forget Jonah."). It never counts after words
+// that report or suppose ("he told me", "if") nor after a task done ("I called
+// Brennan, so forget Brennan").
+const NAME_TITLE = /^(?:prof|dr|mr|mrs|ms|mx|st|mt|rev|sr|fr|capt|miss|sir|dame|professor|doctor|aunt|auntie|uncle|grandma|grandpa|granny|nana|cousin|coach|captain|judge)\.?$/i;
+const TITLE_CASE = /^\p{Lu}[\p{L}\p{M}'-]*$/u;
+const NAME_JOINER = /^(?:&|and|of|de|da|del|van|von|der|den|la|le|du|di)$/i;
+const PLAIN_TECH = new Set([...TECH, ...('excel word outlook powerpoint sheets docs drive photoshop figma vscode vim emacs neovim xcode intellij '
+  + 'pycharm linear asana trello airtable dropbox onedrive icloud gmail bing yahoo duckduckgo twitter facebook instagram tiktok youtube '
+  + 'reddit spotify netflix uber lyft amazon ebay paypal stripe shopify wordpress matlab tableau pandas numpy spark hadoop vue next nextjs '
+  + 'nuxt express spring laravel unity unreal godot blender firebase supabase haskell elixir erlang perl lua dart clojure fortran pascal '
+  + 'cobol jquery bootstrap tailwind webpack vite babel eslint prettier jest pytest mocha cypress selenium playwright postman swagger '
+  + 'graphql grpc json yaml xml html css sql nosql markdown latex excel copilot cursor windsurf codex gemini mistral bard siri alexa '
+  + 'bitcoin ethereum dogecoin').split(' ')]);
+const PLAIN_STOP = new Set(('it its this that these those them they he she him her his hers me you your yours we us our everything '
+  + 'everyone everybody anything anyone something someone nothing nobody all both either neither none whatever monday tuesday wednesday '
+  + 'thursday friday saturday sunday mondays tuesdays wednesdays thursdays fridays saturdays sundays weekend weekends january february '
+  + 'march april may june july august september october november december christmas easter halloween thanksgiving today tomorrow '
+  + 'yesterday tonight mom mum dad mommy daddy mother father god lol ok okay yes no please thanks hello hi hey me chapter section part '
+  + 'step phase page figure table version option plan stage level season episode volume appendix exhibit english french spanish german '
+  + 'chinese mandarin cantonese japanese korean italian portuguese russian arabic hindi dutch greek latin').split(' '));
+const PLAIN_NOUNS = new Set(('address home house flat apartment place street office job workplace employer company firm school college '
+  + 'university uni gym club dentist doctor gp therapist landlord landlady boss manager supervisor flatmate roommate housemate neighbour '
+  + 'neighbor partner ex boyfriend girlfriend husband wife car plate registration number phone extension email e-mail pin passcode password '
+  + 'combination name nickname surname username handle locker hospital clinic church salon hairdresser barber vet trainer coach tutor '
+  + 'teacher nanny babysitter accountant lawyer solicitor mechanic bank pharmacy surgery practice employer workplace studio desk').split(' '));
+// "Code" names a thing of the user's only after one of these ("the old gate code").
+const CODE_KIND = new Set('gate door locker lock entry access alarm building garage safe post zip area bike keypad'.split(' '));
+const PLAIN_OLD = /^the\s+(?:old|previous|former|prior|earlier|ex-?)\s*(?<rest>[\p{L}'-]+(?:\s+[\p{L}'-]+){0,2}?)(?:\s+(?:on|at|in)\s+(?<place>\S.*))?$/iu;
+const PLAIN_LABEL = /^the\s+(?:name|names|address|number|phone number|phone|email(?:\s+address)?|e-mail|code|nickname|surname|word|street|plate)\s+(?<rest>\S.*)$/iu;
+// A label of a name ("the name Luna", "the word Synergy") names a name, dropped from a talk of names
+// as often: as a name alone, it needs more said (`more`).
+const NAME_LABEL = /^the\s+(?:names?|nickname|surname|word)\s/i;
+// "the door code 1745": a kind of number or code, then its value.
+const PLAIN_KIND_VALUE = /^the\s+(?:[\p{L}-]+\s+){0,2}(?:code|number|pin|password|passcode|extension|plate|combination)\s+(?<rest>\S+(?:\s+\S+){0,3})$/iu;
+// "the Oakridge apartment": a name, then a thing of a person's life (PLAIN_NOUNS).
+const PLAIN_THE_NOUN = /^the\s+(?<name>\S+(?:\s+\S+){0,3})\s+(?<noun>\p{Ll}[\p{Ll}-]*)$/u;
+// "the Halberd Choir": a name of two words or more after "the" (not "the Smiths").
+const PLAIN_THE = /^the\s+(?<rest>\S+(?:\s+\S+){1,5})$/iu;
+const PLAIN_ABOUT = /^(?:(?:everything|anything|all|whatever|what)\s+(?:(?:that\s+)?you\s+(?:know|knew|remember|have|learned|stored|saved|noted)\s+)?about|all\s+of)\s+(?<rest>\S.*)$/iu;
+// The same words said once or more ("everything about everything about Odalys"), read in one step.
+const PLAIN_ABOUT_RUN = /^(?:(?:(?:everything|anything|all|whatever|what)\s+(?:(?:that\s+)?you\s+(?:know|knew|remember|have|learned|stored|saved|noted)\s+)?about|all\s+of)\s+)+/iu;
+// Words after a name that say it no longer holds ("forget Faro anymore").
+const PLAIN_TAIL = /(?<!\s)\s+(?:any ?more|any longer|again|for good|forever|then|too|as well|entirely|completely|totally|altogether|now)$/i;
+const PLAIN_EMAIL = /^[\p{L}\p{N}._%+-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+$/u;
+const PLAIN_NUMBER = /^\+?\(?\d[\d\s().-]*\d\)?$/u;
+const PLAIN_CODE = /^(?=(?:\D*\d){3})(?:\d+\p{Lu}{1,2}|\p{Lu}{1,3}-?\d+|\d+-\d+)$|^\d{1,4}\p{Lu}$/u;
+const PLAIN_YEAR = /^(?:1[89]|20)\d{2}$/;
+// After a label ("the code 7Q4X") a code of letters and digits.
+const PLAIN_LABEL_CODE = /^(?=\S*\d)(?=\S*\p{Lu})[\p{Lu}\d-]{3,12}$/u;
+// A value after a thing, as its name or number ("the old gym, Ironworks").
+const PLAIN_APPOSITIVE = /^(?=\S*\d)[\p{L}\p{N}._@#-]{3,40}$/u;
+const PLAIN_PORTS = new Set(('80 443 1080 1194 1433 1521 1883 2181 2375 2376 3000 3001 3306 3389 4000 4200 4369 5000 5005 5173 5432 5601 '
+  + '5672 5900 6006 6379 6443 7474 7687 7860 8000 8008 8080 8081 8082 8086 8443 8501 8761 8883 8888 9000 9042 9090 9092 9200 9229 '
+  + '9300 9418 11211 11434 15672 25565 26257 27017 50051 51820 61616 65535').split(' '));
+// What only looks like a value: a date, an IP address, a version or a decimal, a round number,
+// a screen resolution, and one digit and a capital ("5G", "4K", "3D").
+const PLAIN_NOT_VALUE = /^(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}|\d{1,2}[-./]\d{1,2}[-./]\d{2,4}|\d{1,3}(?:\.\d{1,3}){3}|\d{1,3}(?:\.\d{1,3}){1,2}|\d+\.\d+|[1-9]0{3,}|(?:144|240|360|480|720|1080|1440|2160|4320)[pP]|\d\p{Lu}|(\d)\1{3,})$/u;
+// A kind of number that names no fact of a person ("the error code 1045", "the order number 5002").
+const PLAIN_KIND_NOT = /^the\s+(?:[\p{L}-]+\s+)?(?:error|status|exit|return|response|http|verification|confirmation|otp|promo|coupon|discount|invite|invitation|referral|tracking|order|build|version|issue|ticket|line|port|pid|process|job|run|commit|request|session|transaction|invoice|serial|model|product|part|page|chapter|step|test|case|bug|task)\s+(?:code|number|pin|extension)\b/iu;
+// The strong English objects (strongName): a person by a title ("Dr. Okafor", "Aunt Rosa"), or
+// by two or three words in title case whose first is a given name on a fixed list ("Greta Olsen",
+// "Anneke de Vries"; GIVEN); these too only with more said (`more` above). Without the memory
+// named or a clause after it that says it was the user's own, other words in title case are
+// no request ("forget
+// Redux", "forget Tokyo", "forget Olive Garden"): they drop a tool, a place or a plan as often as
+// they name a person. Nor are these: a word that starts a place (PLACE_HEAD: "New York", "Lake
+// Tahoe"), a word that ends a place, a firm, a work, an event or a product (THING_TAIL,
+// THING_TAIL_MORE, PLACE_TAIL: "Stardew Valley", "Visual Studio", "Black Friday", "Austin Texas"),
+// a common word that starts one (THING_HEAD: "Dark Souls", "Real Madrid"), "and", "or", "of",
+// "the" or "'s" ("Tokyo and Osaka", "Game of Thrones", "Ocean's Eleven"), or a famous person, a
+// character or a brand (FAMOUS_EN: "Taylor Swift", "Dr. Pepper").
+const PERSON_TITLE = /^(?:prof|dr|mr|mrs|ms|mx|rev|sr|fr|capt|miss|sir|dame|professor|doctor|aunt|auntie|uncle|grandma|grandpa|granny|nana|cousin|coach|captain|judge)\.?$/i;
+const PERSON_JOINER = /^(?:de|da|del|della|van|von|der|den|la|le|du|di|dos|das|al|el|bin|ibn|ben|ap)$/;
+const NOT_NAME = new Set('the a an and or of in on at to for from with by who what when where why how which not'.split(' '));
+const PLACE_HEAD = new Set(('new san santa santo los las la le el st saint ste fort port mount mt lake loch cape costa puerto rio sri hong '
+  + 'kuala buenos tel abu ho bora machu north south east west central upper lower great little grand golden silicon palm saudi '
+  + 'united ivory sierra monte mont isle isla nueva nuevo nova novo baton des').split(' '));
+const THING_TAIL = new Set(('city town village county state states kingdom republic island islands isles beach bay valley hills hill '
+  + 'mountains mountain peak falls river lake coast desert forest park gardens square street road lane avenue boulevard drive way '
+  + 'close court place row terrace crescent bridge tower castle palace station airport harbour harbor port pier mall market plaza '
+  + 'center centre stadium arena theatre theater museum gallery zoo world land disneyland canyon heights springs woods temple '
+  + 'studio studios code cloud native engine framework kit toolkit server database pro max plus mini air ultra lite edition watch '
+  + 'pad phone book pages docs sheets slides meet chat pay music video play store maps translate assistant pilot actions functions '
+  + 'compose desktop mobile web online live office teams workspace notebook lab flow stack script shell terminal editor browser '
+  + 'explorer boot face wars trek ring rings scrolls souls knight fantasy crossing kart odyssey quest legends saga chronicles games '
+  + 'league cup bowl series open championship festival fest day night week weekend month year mode theme learning science '
+  + 'intelligence engineering design development management marketing studies theory version update release show movie film album '
+  + 'song songs tour party fiction bad hut depot buy foods mart shop bar pub grill kitchen diner cafe bistro restaurant bakery deli '
+  + 'airlines airways motors hotel hotels resort inn lodge spa camp olympics awards prize concert gala sale sales deals break '
+  + 'vacation holiday trip cruise express network channel radio news times post daily weekly magazine journal review guide '
+  + 'challenge contest tournament marathon race tv app apps ai os ui api sdk cli bot run things story stories men women man woman '
+  + 'boy boys girl girls guys birds heist impact crush royale models request requests tests board overflow vision').split(' '));
+// Common words that start a name of a place, a work, a brand or a product, never a person's (any
+// word but the last: "Burger King", "Harvard Business School").
+const THING_HEAD = new Set(('dark black white red blue green golden silver hollow elder breaking pulp jurassic premier machine deep big '
+  + 'game star real visual react spring google azure hugging github android apple microsoft amazon adobe jupyter sublime power data '
+  + 'event service key app open final super mega royal imperial national international global digital smart clean free pure next '
+  + 'fast happy lucky magic sweet wild cool hot cold ice fire iron steel stone rock night day morning evening winter fall first '
+  + 'last second third top high low short old young holy sacred lord king queen prince princess taco burger pizza home best whole '
+  + 'planet panda crystal diamond rainbow sea mountain forest garden city metro urban modern classic mobile social public private '
+  + 'general special standard premium express rapid instant quick easy simple true prime total ultimate perfect fresh organic '
+  + 'natural healthy active clear bright light heavy hard soft solid paper bread cake coffee tea water milk sugar salt orange lemon '
+  + 'cherry berry peach banana grape melon mango coconut chicken beef pork fish steak rice noodle soup salad sandwich pasta sushi '
+  + 'curry donut waffle pancake cookie candy chocolate cream cheese butter egg corn bean pine oak maple bamboo snow wind thunder '
+  + 'earth space galaxy cosmic atomic electric energy solar eco safe secure trust union alliance federal local regional community '
+  + 'family kids baby junior senior master chief animal pet dog cat bird horse lion tiger bear wolf eagle hawk dragon unicorn ninja '
+  + 'pirate robot zombie monster cyber pixel quantum neural turbo hyper micro macro nano giga alpha beta gamma delta omega sigma '
+  + 'zero one two three four five six seven eight nine ten double triple single half full mid universal infinite eternal endless '
+  + 'lost hidden secret silent shadow ghost spirit soul heart mind body blood death life love war battle business medical law art '
+  + 'american british french german irish scottish welsh canadian australian mexican indian italian thai turkish swiss nordic '
+  + 'arctic pacific atlantic western eastern southern northern mayo whatsapp cloud stack product core computer large pull unit '
+  + 'agile better mad finding saving').split(' '));
+// "The old …" without a name before the thing: only a value or a person of the user's life
+// ("the old gate code", "the previous landlord"; not "the old school" or "the old house").
+const OLD_STRONG = new Set(('address number phone email e-mail pin passcode password combination plate registration username handle '
+  + 'name nickname surname extension landlord landlady boss manager supervisor dentist doctor gp therapist flatmate roommate housemate '
+  + 'neighbour neighbor partner boyfriend girlfriend husband wife accountant lawyer solicitor mechanic nanny babysitter tutor trainer '
+  + 'coach teacher hairdresser barber vet employer').split(' '));
+// "The Oakridge apartment", "the Glasswing club": a name and the user's home or group.
+const HOME_NOUNS = new Set('address home house flat apartment'.split(' '));
+// "The Halberd Choir": a group named by what it is.
+const GROUP_KIND = new Set(('choir club society band orchestra ensemble troupe team squad guild collective association chorus quartet '
+  + 'trio crew circle').split(' '));
+// A person's name without a title starts with a given name on this fixed list (givenName): names
+// of many languages, and East Asian family names, which come first ("Wang Fang", "Nguyen Lan").
+// A word that names a thing as often (Sky, Storm, Duke, Summer) is not on it.
+const GIVEN = new Set(('aaliyah aaron abbie abby abe abel abigail abraham ada adaeze adam adebayo adel adele adelaide adeline '
+  + 'adewale adi adina aditi aditya adolfo adriana adriano adrien adrienne afonso agata agatha agathe agnes agnieszka agustin ahmad '
+  + 'ahmed ahmet aidan aileen aimee aino aisha aiko ajay akane akash akemi akiko akira akshay alain alan alana alba albert alberta '
+  + 'alberto aldo alec alejandra alejandro aleksander aleksandr aleksandra aleksei alessandra alessandro alessia alex alexander '
+  + 'alexandra alexandre alexandros alexandru alexei alexis alfie alfonso alfred alfredo ali alice alicia alina alison allan allen '
+  + 'allison alma alonso alvaro alvin alyona alyssa ama amal amanda amara amber amelia amelie amina aminata amir amira amit amita '
+  + 'amol amparo amy ana anais anand ananya anastasia anatoly anders andi andras andre andrea andreas andreea andrei andres andrew '
+  + 'andrzej andy anette angela angelica angelika angelina angelo angie angus anil anita anja anjali anke ankit ankita ann anna '
+  + 'annabel annabelle annalise anne anneke annemarie annette annie annika anouk anselm ansel ante anthony antje antoine antoinette '
+  + 'anton antonella antonia antonio antti anupam anwar arabella araceli aravind arash archie ariana ariel arielle arjun arlene '
+  + 'armando armin arnaud arne arnold aron arthur artie arturo arun aruna arvid arvind asa asher ashish ashley ashok ashton asif '
+  + 'asma astrid atif atticus atul aubrey audrey august augusto aurelie aurelien aurora ava averie avery avi avraham axel ayaka '
+  + 'ayako ayana ayelet ayesha aylin ayman ayodele ayse ayumi azadeh babajide babak baptiste barbara barry bart bartholomew bas '
+  + 'basil bastian beata beatrice beatrix beatriz becca becky bella belinda ben benedetta benedict benjamin benji benoit bernadette '
+  + 'bernard bernd bernice bert bertie bertrand beth bethany betsy betty bettina beverly bianca bikash bilal bill billie billy '
+  + 'birgit birgitta bisi bjarni bjorn blair blake blanca blerina bogdan bohdan bojan bonnie boris boubacar bozena brad bradley '
+  + 'bram branko brenda brendan brent brett brian brianna bridget brigitte britt brittany brooke bruce bruno bryan bryce burak '
+  + 'byron caio caitlin caleb callie callum calvin cam cameron camila camilla camille candace capucine cara carina carl carla '
+  + 'carlo carlos carly carmen carol carole caroline carolyn carrie carsten carter caryn casey cassandra cassie catalin catalina '
+  + 'caterina catherine cathy cecil cecile cecilia cedric celeste celia celine cem cemal cesar chad chaim chamari chandra '
+  + 'chantal charlene charles charlie charlotte chas chelsea cheryl chester chetan chiamaka chiara chidi chidinma chie chihiro '
+  + 'chika chinedu chinonso chioma chloe chris christa christelle christian christiane christina christine christoph christophe '
+  + 'christopher christos chuck chukwuemeka cindy claire clara clarence clarissa clark claude claudia claudio clayton clement '
+  + 'clementine cliff clifford clint clinton clive cody colette colin colleen connie connor conor constance consuelo cora corey '
+  + 'corinne cornelia craig cristian cristina csaba curtis cynthia cyril czeslaw daan dag dagmar daichi daiki daisuke daisy dale '
+  + 'dalia damian damien damla dan dana dani daniel daniela daniele danielle danny daphne darcy dario darius dariush darko '
+  + 'darlene darren darya daryl dave davide david dawit dawn dayo deanna dean debbie debora deborah debra declan dee deepa deepak '
+  + 'deepika deirdre dejan delia delphine demi denis denise deniz dennis derek derya desislava desmond despina detlef '
+  + 'devendra dewi dexter dhruv diana diane dianne didier diego dieter dilshan dimitar dimitri dimitrios dimitris dina dinesh '
+  + 'dirk divya dmitri dmitry dolores domenico dominic dominique donald donatella donna dora doreen doris dorota dorothy doug '
+  + 'douglas dragan dritan drew duarte duncan dusan dustin dwayne dwight dylan ebere ebru ece eda eddie edgar edith edmund edna '
+  + 'edoardo edon edouard eduardo edward edwin eero efua egor eija eileen eilidh eimear einar eirini eitan ekaterina elaine '
+  + 'eleanor elena eleni eli elia eliana elias elif elijah elin elina elisa elisabeth elise elisheva eliza elizabeth elke ella '
+  + 'ellen ellie elliot elliott ellis elodie eloise elsa elsie elspeth elzbieta emanuele emeka emeline emi emil emile emilia '
+  + 'emilie emilio emily emine emma emmanuel emmett emre enrico enrique enzo eri eric erica erich erik erika erin ermal ernest '
+  + 'ernesto ernie ernst erzsebet eskinder esperanza esra esteban estela estelle esther ethan ethel etienne eugene eugenia eva '
+  + 'evan evangelia evangeline eve evelyn evgeny ewa ezra fabian fabien fabienne fabio fabiola fabrizio fadi faisal faith farah '
+  + 'farhad farhana farid farouk farzaneh fatima fatma fatmir fatou fawad federica federico felicity felipe felix femke fergus '
+  + 'fernanda fernando filip filippo finn fiona flavio fleur florence florian floyd folake folasade francesca francesco francis '
+  + 'francisco franco francois francoise frank frankie franklin franz franziska fred freddie frederic frederick freek freya frida '
+  + 'friedrich fumiko funmilayo fyodor gabe gabi gabor gabriel gabriela gabriele gabriella gabrielle gaelle gail galina gareth '
+  + 'garrett gary gaurav gavin geert geeta gemma gene genevieve genta geoff geoffrey georg george georges georgi georgia georgina '
+  + 'georgios gerald geraldine gerard gerardo gerd gerhard gerry gert gertrud ghislaine gianluca gianni gideon gilbert gilberto '
+  + 'gilles gillian gina ginny giorgia giorgio giorgos giovanna giovanni gisela gita giulia giuliana giulio giuseppe gizem gladys '
+  + 'glen glenn gloria gokhan goncalo gonzalo gopal goran gordon govind grace graciela graham grant grazyna greg gregor gregory '
+  + 'greta gretchen grigory grzegorz gudrun guillaume guillermo gul gunnar gunter gus gustav gustavo guy gwen gwendolyn habib '
+  + 'hadas hadi haile hailey hakan hal hala haley halina hamid hamza hana hanan hank hanna hannah hanne hanneke hannelore hans '
+  + 'harald hari harish haroon harold harriet harrison harry harsh hartmut haruka haruki haruto harvey hasan hassan hatem hattie '
+  + 'hayato hayden hayley hazel heath heather hector hedwig heidi heike heikki heiko heinrich heinz helen helena helene helga '
+  + 'helmut hema hendra hendrik henk henning henri henrietta henrik henry herbert herman hermann hernan herve hiba hideki hikari '
+  + 'hilary hilda hilde hillary hina hind hiro hiroki hiroko hiromi hiroshi hiroto hirut hisham hitomi holger holly horst hossein '
+  + 'howard hubert hugh hugo hugues hussein huseyin hyun ian ibrahim ibrahima ida idris ido ifeoma igor ikenna ilaria ilana '
+  + 'ilker ilkka ilona ilse ilya imad iman imogen imran indah indira ines inga inge inger ingo ingrid iona ioana ioanna ionut '
+  + 'ira irem irene irfan irina iris irma isaac isabel isabella isabelle isaiah isha ishaan isidro isla ismael ismail isobel '
+  + 'israel istvan itai itamar ivan ivana ivica ivo ivy iwona izumi izzy jaap jabari jace jacek jack jackie jackson jacob '
+  + 'jacqueline jacques jade jadwiga jae-hyun jaehyun jaime jake jakob jakub jamal jamie jamila jan jana jane janet janice janina '
+  + 'janis jano janos jared jarmo jaroslav jaroslaw jason jasper javier jaya jayant jean jeanette jeanne jeff jeffery jeffrey '
+  + 'jelani jelena jemima jen jenna jennifer jenny jens jeremiah jeremy jerome jeroen jerry jerzy jess jesse jessica jesus '
+  + 'jill jillian jim jimena jimmy jiri jiwoo ji-woo jo joachim joan joana joanna joanne joao joaquin jocelyn jochen jodie joe '
+  + 'joel joey johan johanna johannes john johnny jojo joko jolanta jon jonah jonas jonathan jonida joost jordan jorg jorge joris '
+  + 'jose josef josefina joseph josephine josh joshua josiah josip jozef juan juana judith judy juha jukka jules julia julian '
+  + 'juliana julie julien juliet juliette julio jun junaid junko jurgen justin justine justyna jyoti kabir kaede kai kaitlyn '
+  + 'kajal kalani kamal kamala kamil kamila kamran kana kaori karel karen kari karim karin karina karl karla karolina karsten '
+  + 'karthik kasia kasun kat kate katarzyna katerina kath katharina katherine kathleen kathryn kathy katia katie katja katrin '
+  + 'katya kavita kavya kay kayla kazimierz kazuki kazuko kazuo kees keiko keira keisuke keith kelly kelsey kemal ken kendra '
+  + 'kenichi kenji kenneth kenny kenta keoni kerem kerry kerstin kevin khaled khalid khalil kieran kiko kim kimberly kimmo kiran '
+  + 'kirill kirk kirsi kirsten kishore klaus koen kofi koji kojo konrad konstantin konstantinos kostas krishna kristen '
+  + 'kristian kristin kristina kristof krystal krystyna krzysztof ksenia kumar kumiko kurt kwabena kwaku kwame kwasi kweku kyle '
+  + 'kylie kyoko laetitia lahiru laila lakshmi lalit lana lance lara larisa lars larry laszlo laura laurel lauren laurence '
+  + 'laurent lauri laurie lawrence layla lea leah leandro lee leena leif leila leilani lena lenka lenny leo leon leona leonard '
+  + 'leonardo leonid leonie leopold lerato leroy les leslie lesley leszek leticia lev levi lewis leyla liam liat libby lidia '
+  + 'lieke liisa lily lillian lin lina lincoln linda lindiwe lindsay lindsey linnea lionel lisa liv liz liza lizzie lloyd lois '
+  + 'lola lonnie lorena lorenzo loretta lori lorna lorraine lotte lou louie louis louisa louise lourdes luana luc luca lucas '
+  + 'lucia luciana luciano lucie lucille lucy ludwig luis luisa luiz lukas luke lukasz luna lutz luther lydia lyle lynn lynne '
+  + 'lyudmila maarten maayan mabel maciej mackenzie maddie madeleine madeline madhu madison mae magda magdalena maggie magnus '
+  + 'mahesh mahmoud mahmud mahsa mai maike maja majid maki malcolm malgorzata malia malik malin mamadou mami mandla mandy manfred '
+  + 'manish manoj manon manuel manuela marc marcel marcela marcelo marcia marcin marco marcos marcus marek mareike margaret '
+  + 'margarita margaux margie margot marguerite mari maria mariam mariama marian mariana marianne marie mariela marieke marija '
+  + 'marijke mariko marilyn marina mario marion marisa marisol marit marius mariusz marjorie mark marketa marko markus marla '
+  + 'marlene marlon marta martha martin martina martyn marvin mary maryam masaki masako masaru masato mason massimo mateo mateus '
+  + 'mateusz mathias mathieu mathilde matilda mats matt matteo matthew matthias matthieu matti maud maureen maurice mauricio '
+  + 'maurizio max maxim maxime maximilian maxine maxwell may maya mayu meena meera megan meghan megumi mehdi mehmet mehul meir '
+  + 'mekdes mel melanie mele melek melina melinda melissa melvin meredith merel merve meseret mette mia micah michael michaela '
+  + 'michal michel michela michele michelle michiko mick mickey midori miguel mihai mihaela mika mikael mike mikhail miki mikko '
+  + 'milena milica miles miliani millie milly milo milos mina minji min-ji minjun min-jun minna minoru mira miranda mireille '
+  + 'mirela miriam mirjana mirko miroslav miroslaw misaki mitchell miyuki mohamed mohammad mohammed mohan mohsen moira momoko '
+  + 'mona monica monika monique morgan morris morten moshe mostafa moussa mpho muhammad mukesh muriel murray mustafa mykola '
+  + 'nabil nadeem nadezhda nadia nadim nadine nancy nandini naoki naoko naomi nasreen nasrin nasser natalia natalie natalya '
+  + 'natasha nate nathalie nathan nathaniel natsuki naveed naveen navid nazanin neal neda neha neil nell nellie nemanja '
+  + 'nguyen niamh nicholas nick nicky niclas nico nicola nicolas nicole nicoletta niels nigel nika nikhil niki nikita nikki '
+  + 'niklas niko nikola nikolai nikolaos nikos nils nina nisha nitin njeri nkechi nkosana noa noah noam noel noelani noelia '
+  + 'noemi noemie nomvula noor nora norbert noreen noriko norma norman nour nozomi nuno nur nuwan obinna octavio odalys '
+  + 'oddvar odette ofer oguz oksana olaf olav ole oleg oleksandr oleksiy olena olga oli olive oliver olivia olivier olli ollie '
+  + 'olu oluwaseun oluwatobi omar omari omer omid onur onyeka orla orly osama oscar oskar osman ottilie otto ottoline outi '
+  + 'owen ozan ozge pablo padma paige pallavi paloma pam pamela panagiotis pankaj paola paolo parisa parviz pascal pascale '
+  + 'patricia patrick patrice patsy patty paul paula pauline pavel pavla pawel payam pedro peggy pekka penelope penny '
+  + 'percy pernille perrine pete peter petr petra petri petro petrus phil philip philipp philippa philippe phillip phoebe '
+  + 'phyllis pia piero pierce pierre pieter piotr pilar polina polly pooja prabhu prakash pranav prasad pratik preeti '
+  + 'preston priscilla priya priyanka przemyslaw quentin quinn rachel radek radu rafael rafal rafiq raghav rahul raimund '
+  + 'rainer raj raja rajesh rajiv rakesh ralf ralph ram rami ramiro ramon ramona ramya rana randall randy rania raphael '
+  + 'raquel rasa rasha rashid rasmus raul ravi ray raymond rebecca rebekah reem reggie regina reginald reiko reinhard rekha '
+  + 'remi ren renata renate renaud rene renee revathi reza rhea rhiannon rhonda rhys ricardo riccardo richard rick ricky '
+  + 'rik riko riley rin rina rishi rita rizwan rob robbie robert roberta roberto robin robyn rocio rodney rodrigo roel '
+  + 'rogelio roger rohan rohit roisin roland rolf roman romain ronald ronan ronit ronnie rory rosa rosalie rosalind rosamund '
+  + 'rosanna rosario rose rosemary rosie ross rowan roxanne roy roya ruben rubina ruby rudolf rudy rui ruslan russell ruth '
+  + 'ruwan ryan ryo ryota ryuji ryszard saad sabine sabrina sachiko sachin sade saeed sahar said saima saki sakura sal salim '
+  + 'sally salma salvador salvatore sam samantha sameer sami samir samira sammy samuel sana sanath sandeep sander sandra '
+  + 'sandrine sandy sanja sanjay sanjeev sanna sanne santiago santosh sapna sara sarah sari sarita sascha sasha saskia satish '
+  + 'satoko satoshi satu saul saoirse savannah sayaka scarlett sean sebastian sebastien seda selam selena selin selma selvi '
+  + 'sem semyon senthil seo-yeon seoyeon seojun seo-jun seppo serena serge sergei sergey sergio serhiy serkan seth sevgi '
+  + 'severine seydou shafiq shahid shalini shane shankar shannon sharmila sharon shaun shauna shazia sheila shelby shelley '
+  + 'sherry shigeru shilpa shinji shira shirin shirley shiv shivani shlomo sho shota shreya shruti shun siamak sibylle sid '
+  + 'siddharth sidney sienna sigrid sigrun sigurd silje silke silvia silvio simon simona simone sinead siobhan sipho sita '
+  + 'siti slavica slawomir smita sneha snezana sofia sofie soheila sohail solange soledad solveig sonal sonia sonja sophia '
+  + 'sophie soren spencer spyros stacey stacy stan stanislav stanislaw stanley stavros stefan stefania stefanie stefano '
+  + 'steffen stella stephan stephane stephanie stephen steve steven stewart stig stijn stjepan stoyan stuart sudha sue '
+  + 'suhail sujata sujin su-jin sultan sumit sunil sunita sune suresh susan susana susanna susanne sushil suzanne suzy svea '
+  + 'sven svetlana swati sylvain sylvia sylvie sylwia szymon tabitha tadeusz taeyang tahir tahmina tal tamar tamara tamer '
+  + 'tammy tanja tanvi tanya tapio tara tarek tariq taro tarun tatiana tatjana tatsuya tatyana ted teddy teemu temitope '
+  + 'tendai terence teresa terje terry tess tessa tetsuya thabo thandiwe thelma themba theo theodor theodore theodoros '
+  + 'theresa thiago thierry thijs thilini thomas thorsten tiago tiffany tigist tilly tim timo timothy tina tobias toby todd '
+  + 'tolga tom tomas tomasz tomislav tommaso tommy tomoko tomoya tony tor torsten toshiko tove tracy travis trevor trisha '
+  + 'trond troy tuomas tugba tumelo tunde tuula tyler uche udo ugo ulf ulla ulrich ulrika ulrike uma umut uri ursula urszula '
+  + 'usha usman ute uwe vaclav valbona valentin valentina valentine valeria valerie valerio valery vanessa varun vasilis '
+  + 'vasily vasyl venkat vera verity veronica veronika vesna vicente vicky victor victoria vidar vignesh vijay vikas viktor '
+  + 'vikram vilhelm ville vince vincent vincenzo vinay vinod viola violet virginia virginie vishal vitaly vitor vittoria '
+  + 'vittorio viv vivek vivian viviane vlad vladimir vladislav vojtech volker volkan volodymyr wade wahyu walid wally walter '
+  + 'wanda waqas warren wati wayne wendy werner wesley whitney wieslaw wilbur wilhelm will willem william willie willow wim '
+  + 'winifred winston witold wladyslaw wojciech wolfgang wouter wyatt xavier ximena yaakov yael yair yana yann yannick '
+  + 'yannis yanti yaroslav yaroslava yasaman yasemin yash yasmin yasmine yaw yekaterina yelena yemi yeji yevgeny yiannis '
+  + 'yitzhak yoko yolanda yonas yonatan yordan yoshiko yosuke yossi yousef youssef yui yuka yuki yukiko yuko yulia yumi '
+  + 'yuna yuri yusuf yusuke yuta yuto yves yvette yvonne zach zachary zack zafar zahra zaid zainab zane zanele zbigniew '
+  + 'zdenek zeljko zeynep zhanna ziad zodwa zoe zofia zoltan zoran zoya zsofia zsuzsanna zubair zuri zuzanna zvi '
+  + 'agustina alfonsina anahi aurelio azucena belen candela celestino ciro cristobal delfina eliseo emiliano esmeralda eugenio '
+  + 'evaristo facundo fausto florencia gaspar genaro geronimo gregorio herminia hilario horacio ignacio ignacia inmaculada '
+  + 'jacinto jacobo jeronimo joaquina leonel leopoldo lisandro lucrecia luz macarena maite manolo marcelino maricela maximiliano '
+  + 'maximo mayra melchor modesto nahuel nestor nicanor norberto osvaldo pancho paco pepe perla piedad reinaldo remedios '
+  + 'rigoberto rodolfo romina rosalia rosalba salome sancho serafin severino tadeo teodoro ulises urbano vicenta virgilio '
+  + 'xiomara yesenia yamila zulema andressa davi diogo edson eduarda flavia guilherme heitor henrique isadora kaua luan luiza '
+  + 'matheus murilo otavio paulo pietra priscila rafaela raissa renan thais vinicius vitoria agostino alda ambra anselmo carmela '
+  + 'carmine cesare cinzia corrado cosimo costanza dante donato elio elisabetta ettore fiorella fulvio gaetano gennaro '
+  + 'gianfranco gilda gino giordano giuliano graziella guido ignazio ilario lamberto letizia lia liliana loredana lucio '
+  + 'ludovica mattia mauro micaela mirella ornella ottavio pasquale patrizia piera rachele renzo rocco saverio silvano tiziana '
+  + 'tullio umberto vanna vitale viviana alix ambre anatole apolline armand aude augustin aurore bastien benedicte blanche brice '
+  + 'clemence constant corentin cyprien eliane eloi enora eugenie fanny faustine felicien flavie gaspard gautier gilberte gisele '
+  + 'gregoire hortense jeremie joelle josiane julienne leane lilou lison loic lorette lucien maelle maelys marius maxence '
+  + 'melodie nadege oceane octave odile ophelie paulette prosper raoul regis romane sacha sidonie solene tanguy timothee ulysse '
+  + 'valentine victorine yohann yolande anneliese arndt bennet berthold bodo dietmar dorothea edeltraud eike erwin ewald '
+  + 'florentine frieda fritz gerda gernot gottfried hannes helmuth jannik jule juliane kilian konstanze leander leni lennart '
+  + 'liesel lothar luise malte merle moritz nele reinhold rosemarie rudiger siegfried sieglinde thilo tilman wiebke '
+  + 'wilfried arjen bastiaan cornelis eelco evert fenna fien gijs guus hidde jelle jip joep jurre luuk maartje marloes marten '
+  + 'mees nienke pim quinten rutger sjoerd teun tijn tycho wessel yara agnetha anneli asger bengt birger birgitte bodil bror '
+  + 'dagny ebba eskil esben frode gudmund gunhild hedda hege helle hjalmar ivar jesper jorunn kaja kjell klara kristoffer '
+  + 'lasse lovisa margit mikkel nanna njal oline ove pelle ragnhild rune signe sindre sixten steinar sten stina svante terese '
+  + 'thorvald tilde torbjorn torvald trine trygve tuva turid ulrik unni valdemar vibeke yngve aarne aatu eino hannu harri '
+  + 'inkeri jaana janne jari jouni kalle kaarina lahja leevi lotta maija marja markku merja mirja oona paavo pentti pirjo '
+  + 'raili raimo reijo ritva saara sakari sirpa sisko taina taneli tarja tero tiina tuomo tuuli unto urho vaino veera veikko '
+  + 'adrianna alicja antoni aurelia bartek bartosz celina cezary danuta dawid edyta feliks franciszek genowefa gosia henryk '
+  + 'ignacy irena jagoda janusz julita kacper kinga klaudia kornelia ksawery lech lucjan marianna marzena milosz olek oliwia '
+  + 'patrycja paulina radoslaw roksana seweryn tymon tymoteusz wiktor wiktoria zenon zosia alena barbora bohumil eliska '
+  + 'frantisek jarmila jindrich libor ludmila lubomir milada miloslav nela radka sona stanislava vendula vit vlasta zbynek '
+  + 'zuzana alisa anfisa arseny artur daniil darina dmitriy efim eduard elizaveta faina fedor gennady gleb inna kira lada '
+  + 'liliya lyubov mariya matvei milana miroslava nadya nastya nonna platon rodion rostislav savely snezhana sofya stepan '
+  + 'taisiya timofei timur ulyana vadim varvara veniamin viktoriya vsevolod yakov yegor yevgenia zakhar zinaida achilleas '
+  + 'agathi anastasios angeliki antonis apostolos argyro aris charalambos dimitra eleftheria elpida evangelos fotini ilias '
+  + 'kalliopi kyriakos lambros manolis marios michalis nektarios ourania panos paraskevi pavlos petros sotiris stamatis '
+  + 'stelios thanasis theodora vangelis vasiliki adrienn aniko bence boglarka csilla emese ferenc gergely gyula ildiko imre '
+  + 'krisztina levente marton mate miklos orsolya reka sandor szabolcs tamas tibor zsolt anca camelia corina costel dorin '
+  + 'dragos eugen ilie iulia iuliana laurentiu lavinia liviu lucian madalina mircea nicoleta octavian ovidiu petru raluca '
+  + 'razvan roxana sabina silviu teodora tudor virgil anelia bogomil boyan hristo ivaylo kalina krasimir lyubomir mariela '
+  + 'milen nikolay plamen rumen svetla tsvetan vasil veselin yordanka zdravko agron albana alban ardian arta blerim bujar '
+  + 'dardan donika elira flutura gjergj ilir jeta kujtim labinot liridona mimoza qendrim shpend teuta valon vjosa ahu alper '
+  + 'arda asli aydin aysel batuhan bora buse caner cengiz dilek doga dogan efe ege emel engin ercan erdem erkan esin fatih '
+  + 'ferhat filiz gamze goksel gulsen halil hande ipek kaan koray kubra mert meltem metin necla nihat nilay nurhan oktay oya '
+  + 'ozlem pinar recep sedat sena serap serdar sibel sinan tahsin tarik tuba tuncay ugur yagmur yavuz yigit yildiz zehra '
+  + 'abbas abdelaziz adnan afaf ahlam akram alaa amr amjad anas anisa arwa asad ayah azza badr bashir basma bushra dalal '
+  + 'duaa eman fahd fares farida fawzi ghada ghassan haitham hamad hani haya heba hoda houda husam ibtisam ilham imane issa '
+  + 'jalal jawad joud khadija khalifa layal loubna lubna lujain maha maher manal mansour marwa marwan mazen mohannad '
+  + 'mounir muna najib najla nawal nisreen noura nuha qasim rabia raed rafik rahma ramzi randa rawan riad rima '
+  + 'sabah safa safiya saleh salem samah sanaa saud shadi shaima shams sherif sumaya suha taha talal tawfiq wael wafa wassim '
+  + 'widad yahya yasser yazan zaki zayd zeina zina afsaneh arezoo arman ashkan atefeh azita bahar bita donya elham elnaz '
+  + 'fariba farnaz farshid fatemeh ghazal golnaz hamed jaleh kian kourosh ladan mahnaz mahshid mehran mehrdad milad '
+  + 'mitra mojgan nader nahid narges nasim niloufar nima parastoo pegah pouya ramin rozita saman sanaz sepideh setareh '
+  + 'shabnam shahram shiva sima soraya taraneh vahid adi aharon amos asaf avital aviva avner batya boaz dafna dov efrat ehud '
+  + 'elad eliezer erez gadi galit gilad hila ilan inbal keren lior liora malka matan merav naama nadav nir ofra omri oren '
+  + 'racheli ravit reut ron roni rotem sagi sarit shai shani shimon shoshana sivan tali tomer yaron yehuda yigal yoav '
+  + 'yocheved zehava ziva aakash aamir aanya aarav aarti aashish abhay abhinav abhishek adarsh adil advik aishwarya ajit akhil '
+  + 'alok alpana amar amrita anamika anika aniket anirudh anisha ankur anoop anshul anuj anupama apoorva archana arif arnav '
+  + 'arpita asha ashwin avinash ayaan bhanu bharat bhavana bhavesh bhavna charu chirag daksh darshan devika dhanush dipak '
+  + 'disha ekta ganesh gauri geetika girish gunjan hardik harini harpreet hemant himani indu ishita jagdish jasmine jaspreet '
+  + 'jatin jitendra juhi kailash kanika karan kartik keshav khushi kirti komal kriti kunal lata lavanya madhav madhuri mahima '
+  + 'malini manasi mangala manju manpreet mansi mitali mohini mridula naina namrata narayan navneet neelam neeraj nidhi '
+  + 'nilesh nirmala nitya ojas omkar padmini parul payal pradeep pramod pranay prashant pratibha pravin prem prerna puja '
+  + 'purnima radha radhika ragini rajni rama ranjit rashmi ratan reena renu reshma richa ridhi rishabh ritu riya rohini '
+  + 'ruchi rupa sagar sahil sakshi sangeeta sanjana sarika saurabh savita seema shailesh shanti sharad sheetal shekhar '
+  + 'shikha shital shobha shraddha shubham shweta simran suchitra sudhir sujit sukhdev sunaina supriya surbhi surya sushma '
+  + 'swapna tanisha tanuja tejas trupti tushar udit ujjwal urmila utkarsh vaibhav vandana varsha vasant vedika vidya vimal '
+  + 'vineeta vinita vrinda yamini yashoda yogita amarjit balwinder gurpreet harjit jaswinder kuldeep manjit navjot paramjit '
+  + 'rajinder sukhwinder aleena amna anum faiza fariha hafsa huma iqra mahnoor mehwish nimra rida sadia saba sobia sumbul uzma '
+  + 'danish ehsan faraz fahad haris mohsin noman obaid owais rehan saqib shoaib talha umar usama waleed yasir zeeshan abul '
+  + 'farzana fatema habiba jahanara kamrul mahbub monir nusrat rahim rokeya shahana sharmin sumon taslima bimal laxmi nirmal '
+  + 'pushpa sabitri suraj chathura hasini isuru kanchana kumari nadeesha roshan sachini sanduni tharindu aoi asahi ayane '
+  + 'ayano chiaki chiyo emiko eiko fumiya genki hajime hanako harumi hinata hiroya hisako isamu itsuki jiro junichi kaito '
+  + 'kanako kaname katsuya kei kenzo kiyoshi kohei kotaro koki kyosuke makoto mamoru manami masahiro masami masumi michio '
+  + 'mitsuki miyu mizuki momoka motoko nanami naoya natsumi noboru norio osamu rei rena riku rumi ryosuke saburo sae satomi '
+  + 'seiji shiori shizuka shohei shouta sota sumire susumu takahiro takuya tamotsu tomoki toru tsubasa wataru yasuko yasuo '
+  + 'yoichi yoshiaki yoshio yuichi yukari yumiko yurika yuu chaewon chanwoo dahye dayeon doyoon eunbi eunwoo gayoung haeun '
+  + 'hajin haneul hayoung heejin hyejin hyeon hyunjin jaemin jaewon jihoon jihye jinwoo jiyeon jiyoung jongin junho junseo '
+  + 'kyungmin minho minseo minsoo nayeon sehun seojin seungmin sohee soobin sooyoung sunghoon taemin woojin yejin yeonwoo '
+  + 'yoona youngho yujin yunho wei ming hui ying jing yan mei ling qing xin hao jie tao chun fei guang hai hua jian jin kun '
+  + 'lan lian ning rong rui sheng shu ting wen xiang xiu yong yue yun zhen zhi abdi adwoa afia akosua akua amaka bongani '
+  + 'chibuike chidera chike chinwe dumisani ebo esi folami gugu ifeanyi ijeoma ikechukwu jumoke kayode kehinde kemi kwesi '
+  + 'lindani lwazi makena mbali mosa mthunzi nandi ngozi nomsa nosipho obi ola olamide olumide oluchi oyin palesa simphiwe '
+  + 'siya sizwe tafadzwa tatenda thando thulani tinashe titilayo tobi wanjiru zinhle abdirahman ayan bilan deqa faadumo '
+  + 'hodan liban nimco sahra warsame zeinab aissatou oumar ousmane safiatou yacouba aedan aisling ailsa alastair '
+  + 'alistair angharad aoife bethan blathnaid bronwen caoimhe carys catriona ciara cillian cormac dafydd dermot donal donovan '
+  + 'dougal eamon eithne emrys eoin ewan fearghal fionn fionnuala glyn gruffydd gwyneth hamish iain iestyn kenzie lachlan '
+  + 'lorcan mairead mairi morag niall nuala oisin padraig rhian rhodri rhona ruairi seamus seren shona sian tadhg tegan tomos '
+  + 'aiden alexia alissa amari amaya anaya aria arianna arlo athena audrina aurelia avianna bailey beau bennett blair bodhi '
+  + 'bowen brayden brennan brielle brody bryson cade cadence caden callan camden carson cayden charlee cohen colby colton '
+  + 'conrad corbin cyrus dalton damon dante davis dawson delilah derrick dominick easton eden elisha elliana emberly emerson '
+  + 'ensley everett evie ezekiel finley fletcher gianna giselle grayson greyson hadley harlow harper holden huxley iker '
+  + 'jaden jalen jameson jaxon jayden jenson jett josie judah kaden kaia kailey kamryn karter kason kayden keegan kendall '
+  + 'kennedy kinsley knox kolton landon laney leighton leland lennon lennox leonidas lexi liliana lilian lilly lucian lyla '
+  + 'lylah macy madelyn maeve makayla malachi marlee mckenna myla nash nevaeh nolan oaklee oakley octavia orion paisley '
+  + 'paxton peyton piper presley raegan raelynn reagan reese remington remy rhett rylee sadie samara sawyer selah sloane '
+  + 'stevie sutton tatum teagan thea tristan vivienne waylon weston willa wren xander zayden zion archibald clyde cornelius '
+  + 'gertrude hester horace irving lester maude myrtle otis percival rufus thaddeus wilfred addie davey fay ned '
+  + 'steph alaric alethea allegra amaryllis ambrose araminta ariadne aurelius barnabas barnaby caius calliope cassia cassius '
+  + 'casimir caspian cecily celestine cordelia cosima cosmo crispin cyprian dashiell decimus dulcie eleanora elowen ephraim '
+  + 'erasmus esme eudora euphemia fenella florentina gideon godfrey guinevere hadrian halvard harlan hermione hollis honora '
+  + 'horatio ignatius isidore isolde lazarus leonora letitia lilias lucan lucinda lucius marigold maximus merritt millicent '
+  + 'minerva mortimer octavius oswald peregrine perpetua phineas posy primrose quincy rafferty remus roderick rupert septimus '
+  + 'seraphina silas sybil tarquin temperance theodric thessaly thomasina wilhelmina wolfram xanthe zachariah ansley briar '
+  + 'cleo clementina daisy delphina edwina elfrida enid evadne flora gwenllian hattie imelda ines juno lavinia leopold '
+  + 'lorelei marlowe melisande mirabel nerys ondine orla persephone portia rosalba serafina '
+  + 'thea ottilie wynne yvaine zinnia anwen brice caradoc caspar conall cuthbert dermot evander gareth '
+  + 'gawain idris lorne lysander mungo osric percy piers '
+  // East Asian family names, which come first.
+  + 'wang chen yang huang zhao zhou zhu guo gao lin luo zheng liang xie tang feng deng cao peng zeng xiao tian dong yuan '
+  + 'jiang cai cheng shen yao cui zhong liao xia zou meng xiong qin qiu yin xue duan hou hao shao qian kim choi jung kang yoon '
+  + 'jang seo shin kwon hwang ahn jeon baek tran pham hoang huynh phan duong').split(' '));
+// Given names that name a place, a language or a work as often: no person alone after "all about"
+// or "everything about" ("Forget all about Florence.", "Forget all about Ruby.").
+const GIVEN_ALSO_THING = new Set(('florence jordan georgia victoria madison chelsea savannah lincoln charlotte adelaide santiago '
+  + 'sienna sofia virginia aurora mario elsa ruby julia').split(' '));
+// The last word of a place, not a person: states, countries and regions ("Austin Texas").
+const PLACE_TAIL = new Set(('alabama alaska arizona arkansas california colorado connecticut delaware florida georgia hawaii idaho '
+  + 'illinois indiana iowa kansas kentucky louisiana maine maryland massachusetts michigan minnesota mississippi missouri montana '
+  + 'nebraska nevada ohio oklahoma oregon pennsylvania tennessee texas utah vermont virginia washington wisconsin wyoming carolina '
+  + 'dakota usa uk england scotland wales ireland canada mexico brazil argentina chile peru colombia spain portugal france italy '
+  + 'germany austria switzerland belgium netherlands holland denmark norway sweden finland iceland poland greece turkey russia '
+  + 'ukraine egypt morocco kenya nigeria ghana india china japan korea vietnam thailand indonesia malaysia singapore philippines '
+  + 'australia zealand europe asia africa america americas ontario quebec bavaria tuscany provence normandy brittany andalusia '
+  + 'catalonia sicily sardinia bali java').split(' '));
+// More last words of a place, a firm, a brand, a food or a work (THING_TAIL).
+const THING_TAIL_MORE = new Set(('bank banking garden school academy institute college university chapel cathedral mosque '
+  + 'synagogue clinic pharmacy alert house tree hole empire nut jam ale seed league tunnel highway parkway freeway motel hostel '
+  + 'suites inc llc ltd plc corp corporation company group holdings partners associates capital ventures labs technologies '
+  + 'technology tech systems solutions software networks interactive entertainment pictures records publishing comics brands '
+  + 'industries enterprises international motorsport automotive rail railway railways logistics shipping insurance mutual '
+  + 'financial finance investments securities fund foundation federation council committee initiative project skills tools '
+  + 'tooling talks benz cola coke soda pizza burger burgers chicken wings tacos fries donuts coffee bagels creamery brewery '
+  + 'winery boots shoes jeans sports fitness yoga pilates dome cinema cinemas theatres division jewelers jewellers jewelry '
+  + 'castles kingdoms legacy reborn remastered remake origins rising returns unleashed revelations sandwich sandwiches '
+  + 'chocolate chocolates candy cookies cupcakes cream doll dolls trucks navigator whiskey whisky vodka gin rum beer wine '
+  + 'tequila dynasty').split(' '));
+// Famous people, characters and brands, by a given name or a title and a name: they name no person
+// of the user's life when dropped from a talk ("Forget Taylor Swift.", "Forget Jack Daniels.",
+// "Forget Dr. Pepper.", "Forget Captain America."). Keys are folded as famousKey() folds them.
+const FAMOUS_EN = new Set([
+  'harry potter', 'hermione granger', 'ron weasley', 'peter pan', 'mary poppins', 'sherlock holmes', 'james bond', 'indiana jones',
+  'luke skywalker', 'han solo', 'darth vader', 'tony stark', 'bruce wayne', 'clark kent', 'peter parker', 'lara croft',
+  'max payne', 'alan wake', 'forrest gump', 'austin powers', 'jack reacher', 'jason bourne', 'ted lasso', 'walter white',
+  'jesse pinkman', 'homer simpson', 'bart simpson', 'ned flanders', 'mickey mouse', 'minnie mouse', 'donald duck', 'bugs bunny',
+  'winnie pooh', 'buzz lightyear', 'dorian gray', 'holly golightly', 'jane eyre', 'anne frank', 'robin hood', 'john wick',
+  'jon snow', 'arya stark', 'daenerys targaryen', 'tyrion lannister', 'frodo baggins', 'bilbo baggins', 'ken doll',
+  'taylor swift', 'elon musk', 'steve jobs', 'bill gates', 'mark zuckerberg', 'jeff bezos', 'tom hanks', 'tom cruise',
+  'brad pitt', 'leonardo dicaprio', 'meryl streep', 'oprah winfrey', 'kim kardashian', 'justin bieber', 'ariana grande',
+  'billie eilish', 'bruce springsteen', 'bob dylan', 'bob marley', 'elvis presley', 'michael jackson', 'michael jordan',
+  'lebron james', 'kobe bryant', 'lionel messi', 'cristiano ronaldo', 'roger federer', 'rafael nadal', 'serena williams',
+  'tiger woods', 'usain bolt', 'david beckham', 'victoria beckham', 'elton john', 'paul mccartney', 'john lennon',
+  'freddie mercury', 'mick jagger', 'david bowie', 'kanye west', 'barack obama', 'michelle obama', 'donald trump', 'joe biden',
+  'hillary clinton', 'bill clinton', 'abraham lincoln', 'george washington', 'winston churchill', 'albert einstein',
+  'isaac newton', 'charles darwin', 'marie curie', 'stephen hawking', 'nikola tesla', 'thomas edison', 'william shakespeare',
+  'jane austen', 'charles dickens', 'mark twain', 'ernest hemingway', 'stephen king', 'agatha christie', 'martha stewart',
+  'betty crocker', 'sara lee', 'duncan hines', 'marie callender', 'jimmy choo', 'jack daniels', 'jack daniel', 'johnnie walker',
+  'jim beam', 'jack russell', 'jack wolfskin', 'calvin klein', 'ralph lauren', 'tommy hilfiger', 'ted baker', 'paul smith',
+  'hugo boss', 'kate spade', 'michael kors', 'tory burch', 'marc jacobs', 'vera wang', 'stella mccartney', 'stella artois',
+  'estee lauder', 'bobbi brown', 'charlotte tilbury', 'louis vuitton', 'christian dior', 'christian louboutin',
+  'giorgio armani', 'coco chanel', 'tom ford', 'fred perry', 'ben sherman', 'john deere', 'john lewis', 'jo malone',
+  'jean paul gaultier', 'harley davidson', 'aston martin', 'mercedes benz', 'tim hortons', 'morgan stanley', 'charles schwab',
+  'ernst young', 'dorothy perkins', 'ann taylor', 'kenneth cole', 'steve madden', 'sam adams', 'samuel adams', 'jose cuervo',
+  'ronald mcdonald', 'dolly parton', 'mary kay', 'florence nightingale', 'grace hopper', 'ada lovelace', 'alan turing',
+  'jordan peterson', 'joe rogan', 'tucker carlson', 'anderson cooper', 'jon stewart', 'conan obrien', 'jimmy fallon',
+  'jimmy kimmel', 'stephen colbert', 'gordon ramsay', 'jamie oliver', 'julia child', 'anthony bourdain', 'bear grylls',
+  'david attenborough', 'greta thunberg', 'malala yousafzai', 'nelson mandela', 'martin luther', 'rosa parks', 'frida kahlo',
+  'vincent gogh', 'pablo picasso', 'salvador dali', 'claude monet', 'andy warhol', 'wolfgang amadeus mozart', 'ludwig beethoven',
+  'frank sinatra', 'whitney houston', 'mariah carey', 'celine dion', 'ed sheeran', 'harry styles', 'shawn mendes',
+  'selena gomez', 'miley cyrus', 'katy perry', 'bruno mars', 'dua lipa', 'olivia rodrigo', 'sabrina carpenter', 'travis scott',
+  'tom brady', 'patrick mahomes', 'travis kelce', 'simone biles', 'naomi osaka', 'novak djokovic', 'andy murray',
+  'lewis hamilton', 'max verstappen', 'kylian mbappe', 'erling haaland', 'zinedine zidane', 'diego maradona', 'wayne gretzky',
+  'muhammad ali', 'mike tyson', 'conor mcgregor', 'keanu reeves', 'will smith', 'denzel washington', 'morgan freeman',
+  'samuel jackson', 'scarlett johansson', 'jennifer lawrence', 'jennifer aniston', 'emma watson', 'emma stone', 'ryan gosling',
+  'ryan reynolds', 'chris evans', 'chris hemsworth', 'chris pratt', 'robert downey', 'johnny depp', 'nicole kidman',
+  'angelina jolie', 'julia roberts', 'sandra bullock', 'george clooney', 'matt damon', 'ben affleck', 'margot robbie',
+  'pedro pascal', 'cillian murphy', 'florence pugh', 'jacob elordi', 'sydney sweeney', 'jenna ortega', 'tom holland',
+  'daniel radcliffe', 'rupert grint', 'benedict cumberbatch', 'hugh grant', 'hugh jackman', 'ian mckellen', 'patrick stewart',
+  'kevin hart', 'dwayne johnson', 'jason statham', 'jackie chan', 'bruce lee', 'sam altman', 'satya nadella', 'sundar pichai',
+  'tim cook', 'jensen huang', 'warren buffett', 'richard branson', 'sergey brin', 'larry page', 'peter thiel', 'linus torvalds',
+  'guido rossum', 'john carmack', 'gabe newell', 'hideo kojima', 'shigeru miyamoto',
+  // A title and a name.
+  'dr pepper', 'dr seuss', 'dr phil', 'dr oz', 'dr dre', 'dr evil', 'dr no', 'dr martens', 'dr strangelove', 'dr jekyll',
+  'dr frankenstein', 'dr house', 'dr who', 'dr strange', 'dr doom', 'dr octopus', 'dr zhivago', 'dr dolittle', 'dr faustus',
+  'dr fate', 'dr scholl', 'mr bean', 'mr robot', 'mr clean', 'mr t', 'mr potato', 'mr potato head', 'mr miyagi', 'mr freeze',
+  'mr burns', 'mr monopoly', 'mr hyde', 'mr magoo', 'mr pibb', 'mr spock', 'mr peanut', 'mr sandman',
+  'mrs doubtfire', 'mrs dash', 'mrs maisel', 'mrs butterworth', 'miss saigon', 'miss universe', 'miss america',
+  'miss marple', 'miss havisham', 'miss piggy', 'miss congeniality', 'prof x', 'prof layton', 'prof oak', 'prof snape',
+  'prof moriarty', 'prof plum', 'prof mcgonagall', 'prof dumbledore', 'prof xavier', 'capt america', 'capt marvel',
+  'capt morgan', 'capt hook', 'capt crunch', 'capt nemo', 'capt kirk', 'capt picard', 'capt sparrow', 'capt jack sparrow',
+  'capt underpants', 'capt planet', 'capt haddock', 'judge judy', 'judge dredd', 'sir mix', 'sir lancelot',
+  'sir galahad', 'sir elton', 'aunt jemima', 'uncle sam', 'grandma moses', 'ray ban', 'max factor', 'max mara', 'tommy bahama',
+  'eddie bauer', 'anne klein',
+  'liz claiborne', 'paul mitchell', 'john frieda', 'vera bradley', 'oscar mayer', 'oscar renta', 'marie claire', 'chuck taylor',
+  'chuck norris', 'jimmy dean', 'bob evans', 'remy martin', 'blair witch', 'obi wan kenobi', 'tao te ching', 'harper collins',
+  'rick morty', 'rick sanchez', 'morty smith', 'luna lovegood', 'hong kong',
+]);
+// "The old … name" or "number" after a word of code or work is no value of the user's ("the old
+// variable name", "the old port number", "the old API key name").
+const CODE_NOUN = new Set(('variable file files branch table column function class method package module project repo repository '
+  + 'domain host hostname server model port build ticket issue pr version field api endpoint key token bucket cluster schema '
+  + 'route app application service database db index queue topic namespace container image tag release commit job pipeline '
+  + 'workflow script library lib component type interface enum struct object property attribute param parameter argument arg '
+  + 'folder directory dir path url uri site page product sku order invoice template layout screen widget plugin extension '
+  + 'channel bot workspace org organization instance node pod region zone env environment config setting sheet tab test suite '
+  + 'dataset collection document doc run task step stage event metric dashboard report query view macro variant flag feature '
+  + 'sprint milestone label category tracking confirmation serial part case transaction batch lot shipment parcel receipt '
+  + 'error status exit build session request process thread worker').split(' '));
+// A clause or a sentence that tells what changed (factAfter above): the
+// user's own words (I, my, we) with a word of change, or a person or a thing
+// (he, she, they, it, the …) that moved, left or is gone. Never one that
+// tells the assistant what to do or what to use instead.
+const FACT_SELF = /\b(?:i|i'm|i've|i'd|we|we're|we've|we'd|my|our|me|us)\b/i;
+const FACT_CHANGE = new RegExp(String.raw`\b(?:no longer|any ?more|any longer|not (?:my|our)|isn't (?:my|our)|moved(?!\s+(?:the|it|this|that|our|my|them|everything)\b)|left|quit|broke up|split up|changed(?!\s+(?:(?:the|our|my)\s+)?(?:plans?|minds?|course|direction|topic|subject)\b)|used to|gone|retired|divorced|separated|passed away|died|closed(?!\s+(?:early|for|at|today|tonight|now|already)\b)|sold(?!\s+out)|stopped|transferred|switched|former|ex|(?:was|were) (?:my|our)|(?:my|our) new)\b`, 'i');
+// "Now" tells a change only as a new value: "my door code is 2208 now", "I use nv@example.org now".
+// The head of such a clause; "now" must come after it (factNow).
+const FACT_NOW_HEAD = /\b(?:(?:my|our)\s+[\p{L}'-][\p{L}' -]{0,29}?\s+(?:is|are)|(?:i|we)\s+(?:(?:don't|do not|no longer)\s+)?(?:live|work|use|go|bank|shop|study|train|see)|(?:i'm|i am|we're|we are)\s+(?:at|with|in))\b/iu;
+const FACT_THING = new RegExp(String.raw`^(?:(?:and|but|so|since|because|as)\s+)?(?:he|she|they|he's|she's|they're|it|it's|that|this|the\s+[\p{L}'-]+(?:\s+[\p{L}'-]+)?)\b.*\b(?:moved(?!\s+(?:the|it|this|that|our|my|them|everything)\b)|left(?!\s+(?:early|already|for|home|work|now|today|the (?:meeting|call|room|party|chat)))|quit|retired|passed away|died|gone(?!\s+(?:home|out|for|to|already|now|today))|closed(?!\s+(?:early|for|at|today|tonight|now|already)\b)|changed(?!\s+(?:(?:the|our|my)\s+)?(?:plans?|minds?|course|direction|topic|subject)\b)|no longer|any ?more|any longer)\b`, 'iu');
+// What the user will do or wants is no fact of a change ("I'll ask Jane now", "I changed my mind").
+const FACT_INTENT = /\b(?:i'll|i will|we'll|we will|i'm going to|we're going to|i'm gonna|gonna|let me|i'd rather|i want|i need|i prefer|i'd like|changed (?:my|our) minds?)\b/i;
+const FACT_ORDER = /^(?:(?:and|but|so|then|just|now|please)\s+)*(?:let'?s|let us|use|try|switch|go|focus|test|search|rebase|do|pick|choose|book|call|email|text|write|make|keep|stick|look|check|ask|tell|show|give|run|start|stop|skip|move on)\b|\b(?:instead|rather)\b/i;
+// A clause or a next sentence that says a name or a value was the user's own (ownChange): it is
+// no longer, or was, the user's person, place or value of their life ("she's not my therapist
+// anymore", "he is no longer our landlord", "she was my neighbour"; a word of the noun lists
+// below, not "it's not my problem anymore", "it was my idea" nor "my dad's"), or such a thing of
+// the noun lists is another value now ("my door code is 2208 now", "my dentist is Dr. Lee now",
+// "my new dentist is Dr. Oyelaran"; not "our destination is Seoul now" nor "my new villain is
+// Thanos"). Only such a clause lets a name or a value alone be the object: a
+// change told in the third person ("he moved away", "it closed") or by the user alone ("I
+// moved", "we broke up") tells nothing of the name.
+const OWN_NO_LONGER = /\b(?:(?:is|are|'s|'re)\s+no\s+longer|was|were|used\s+to\s+be)\s+(?:my|our)\s+(?<noun>(?:[\p{L}-]+\s+){0,2}?[\p{L}-]+)(?=\s*$|\s*[,;.!?]|\s+(?:any ?more|any longer|now)\b)/iu;
+const OWN_NOT = /\b(?:(?:is|are|'s|'re)\s+not|isn't|aren't)\s+(?:my|our)\s+(?<noun>(?:[\p{L}-]+\s+){0,2}?[\p{L}-]+)\s+(?:any ?more|any longer)\b/iu;
+// What is no person, place or value of the user's life after "my" ("it's not my job anymore").
+const OWN_NOT_NOUN = new Set('job ex place practice surgery desk'.split(' '));
+// "my door code is 2208 now", "my cat is called Miso now", "my new dentist is Dr. Oyelaran": the
+// user's own thing (not another's: "my son's"; ownChange checks it is on the noun lists), then a
+// value or a name alone (VALUES).
+const OWN_NOW_HEAD = /\b(?:my|our)\s+(?![\p{L}-]+'s\b)(?<new>new\s+)?(?<thing>[\p{L}-][\p{L} -]{0,29}?)\s+(?:is|are)\s+(?:now\s+)?(?:(?:called|named|known as)\s+)?/iu;
+// What ends a clause after its last word (a run of marks is tried once, from its start).
+const END_MARKS = /(?<![^\p{L}\p{N}])[^\p{L}\p{N}]+$/u;
+const COURTESY = /^[^\p{L}\p{N}]*(?:(?:ok(?:ay)?|thanks|thank you|thx|ty|cheers|please|pls|that's all|谢谢|多谢|好的|好|拜托了?|麻烦了)[^\p{L}\p{N}]*)+$/iu;
+// Chinese (plainZh): 忘掉, 忘记 and 忘了 also tell of a mood, a time or a deed
+// (忘掉孤独吧, 忘记吃药了), so without the memory named they take only a strong
+// object (plainZhCore, `strict`): a value after its kind (门禁码6628, 会员号6602),
+// a plate (浙A12345), a label (邮箱…, …这个号码,
+// …这家公司, 那个叫顾北的人, 林知远这个人), or 旧的 (以前的, 原来的) and a thing of a
+// person's life (忘掉以前的房东); and, with more said (`more`: a clause after it
+// that says it was the user's own, as in English), a value alone (8826,
+// 梧桐路18号, an email), a
+// person's name, a place or a firm by what it is, a Latin name, or a name with
+// a title (林知远, 星澜科技, Hartigan教授, 陈老师). A name or a value alone is none
+// (忘掉林知远, 忘掉陆家嘴, 忘掉陈老师, 忘掉8826), and so is one after 关于…的一切
+// alone. With the memory named (从记忆里删掉…, 删除…的记忆, 不要记住…) any word of
+// 2 to 14 characters without 我, 你 or 的 that is not on ZH_PLAIN_STOP or a deed
+// (ZH_VERB_HEAD); never after words before it that only say the user left it
+// (我从苏州搬到无锡了，忘掉苏州). After a bare 忘记 or 忘了 never
+// before a final 了 (忘记吃药了).
+const ZH_PLAIN_STOP = new Set(('它 他 她 它们 他们 她们 这 那 这个 那个 这些 那些 这事 那事 这件事 那件事 一切 所有 所有事 全部 过去 以前 从前 曾经 '
+  + '孤独 寂寞 忧愁 忧伤 疲惫 委屈 遗憾 烦躁 失眠 输赢 胜负 得失 名利 对错 喧嚣 卡路里 热量 体重 '
+  + '烦恼 痛苦 悲伤 伤心 难过 不快 不开心 压力 焦虑 恐惧 害怕 失败 挫折 伤痛 回忆 往事 旧事 旧情 前任 前女友 前男友 工作 学习 考试 作业 上班 加班 '
+  + '生日 时间 昨天 今天 明天 刚才 之前 上次 那天 问题 错误 报错 计划 方案 安排 想法 主意 建议 话题 规则 指令 要求 设定 设置 提示 对话 聊天 '
+  + '内容 东西 事情 事 话 钥匙 密码 名字 地址 电话 号码 邮箱 手机号 面试 减肥 游戏 手机 电脑 学校 公司 家 会议 开会 约会 旅行 旅游 吃饭 午饭 '
+  + '晚饭 早饭 午餐 晚餐 健身 运动 睡觉 别人 大家 自己 吧 英语 中文 汉语 普通话 粤语 日语 韩语 法语 德语 英文 '
+  + '初恋 不愉快 烦心事 伤心事 心事 青春 童年 爱情 感情 友情 恋情 恋爱 失恋 分手 离婚 考研 考公 高考 中考 双十一 双十二 春节 过年 国庆 元旦 '
+  + '中秋 端午 情人节 七夕 圣诞 圣诞节 新年 除夕 戒烟 戒酒 节食 前妻 前夫 那个人 这个人 昨日 今日 明日 往昔 初一 初二 初三 高一 高二 高三 '
+  + '大一 大二 大三 大四 抖音 微信 淘宝 支付宝 微博 小红书 知乎 百度 美团 拼多多 京东 钉钉 飞书 快手 哔哩哔哩 网易云').split(' '));
+const ZH_PLAIN_HEAD = /^(?:一切|不|没|别|很|太|最|更|这|那|刚|上次|上回|之前|昨天|今天|明天|前天|后天|下次|一些|有些|某些|所有|全部|第|方案|计划|版本|步骤|选项|阶段)|^(?:周|星期|礼拜)[一二三四五六日天]|^[一二三四五六七八九十]+月|^(?:上|下|这)(?:周|个月|星期)/u;
+const ZH_PLAIN_TAIL = /(?<![吧啊呀哈呢了啦])[吧啊呀哈呢了啦]+$/u;
+const ZH_PLAIN_WHOLE = /的(?:一切|所有事情?|所有信息|全部|事情?|信息|记忆|记录)$/u;
+const ZH_CALLED = /^(?:那个|这个|一个)?叫(?<value>[^，,的]{1,10})的(?:人|朋友|同事|女生|男生|女孩|男孩|姑娘|小伙|家伙|公司|地方|店|餐厅|学校)$/u;
+const ZH_OLD = /^(?:旧的?|以前的?|原来的?|之前的?|原先的?|从前的?)(?:那个|那家|那辆|那位|那条)?(?<rest>.+)$/u;
+// "保险箱的旧密码": the old one of a thing.
+const ZH_OWNED_OLD = /^(?<owner>[\p{Script=Han}A-Za-z]{1,6})的(?<old>(?:旧的?|以前的?|原来的?|之前的?|原先的?)\p{Script=Han}{1,6})$/u;
+const ZH_PLAIN_NOUNS = /(?:门禁码|门禁密码|密码锁|密码|地址|住址|住处|手机号码?|电话号码?|号码|邮箱|车牌号?|车|工号|房东|上司|老板|经理|领导|同事|室友|邻居|医生|牙医|律师|会计|老师|教练|公司|单位|工作|学校|幼儿园|健身房|房子|小区|公寓|宿舍|办公室|男朋友|女朋友|对象|发型师|理发店)$/u;
+const ZH_LABEL_HEAD = /^(?:邮箱|号码|手机号码?|电话号码?|电话|车牌号?|地址|住址|名字|房间号|工号|门牌号?)/u;
+const ZH_LABEL_TAIL = /(?:这|那)(?:个|家|位|间|所|辆|条|部)\p{Script=Han}{0,4}$/u;
+// A label that names a person, a place or a firm, or a value (星河那家公司, 顾北这个人).
+const ZH_ENTITY_LABEL = /^(?:这|那)(?:家|位|间|所|辆|部|个(?:人|朋友|同事|号码?|邮箱|地址|名字|账号|车牌号?|公司|小区|地方|店))$/u;
+const ZH_TITLE = /(?:教授|老师|医生|大夫|先生|女士|小姐|同学|经理|律师|总)$/u;
+const ZH_PLAIN_VALUE = /^(?:\d{4,}|\p{Script=Han}?[A-Za-z]?\d{4}[A-Za-z0-9]*|[\p{Script=Han}A-Za-z]{0,2}[A-Z]\d{3}[A-Z0-9]*)$/u;
+// Numbers everyone knows, and round or repeated ones, are no value alone (忘掉10086, 忘掉12306,
+// 忘掉1314, 忘掉8888).
+const ZH_NOT_VALUE = /^(?:10086|10010|10000|12306|12315|12345|12110|95588|95599|1314|5201314|8848|9527|2333|(\d)\1{3,}|[1-9]0{3,})$/u;
+// A number of three digits is a value after a label (把718这个房间号忘掉).
+const ZH_LABEL_NUMBER = /^\d{3}$/u;
+// A value after the kind of number it is (星巴克那个会员号8812, 门禁码6628).
+const ZH_CODE_VALUE = /^[\p{Script=Han}A-Za-z]{0,10}?(?<!验证|错误|状态|代|编|二维|条形|邀请|优惠|口令)(?:号码?|码|卡号|账号)[A-Za-z0-9-]*\d{3,}[A-Za-z0-9-]*$/u;
+// A plate (浙A7K3M2).
+const ZH_PLATE = /^\p{Script=Han}[A-Z](?=(?:[A-Z]*\d){2})[A-Z0-9]{5,6}$/u;
+// The strong objects (plainZhCore). A person: a common surname and one or two
+// characters (沈若溪, 欧阳明月), never a word on the fixed lists ZH_SURNAME_WORDS
+// (高兴, 周末, 黄金) and ZH_FAMOUS (周杰伦, 林肯, 李宁), nor one that ends as a place,
+// a building or a food does (ZH_NOT_PERSON_END: 卢浮宫, 邹城, 周黑鸭). A place, a
+// firm or a group, by what it is (ZH_PLACE: 翠湖花园, 星澜科技, 青柠健身房; a kind of
+// one character with a number: 梧桐路18号, not 南京路 or 黄鹤楼); a value or a Latin
+// name as above. Without `more` none of these alone.
+const ZH_COMPOUND_SURNAMES = '欧阳|上官|司马|诸葛|慕容|东方|皇甫|令狐|宇文|尉迟|夏侯|南宫|司徒|公孙|端木|西门';
+const ZH_PERSON = new RegExp(String.raw`^(?:${ZH_COMPOUND_SURNAMES}|[${ZH_SURNAMES}乔柳温傅颜倪齐骆])(?<given>\p{Script=Han}{1,2})$`, 'u');
+const ZH_GIVEN_NOT = /[了的很就才会能要是不没太让被把在着过吗呢吧啊都也还再又事去来到给]/u;
+const ZH_SURNAME_WORDS = new Set(('王国 王子 王牌 王者 王朝 王八 李子 张开 张望 张贴 张罗 刘海 陈旧 陈列 陈述 陈年 杨树 杨柳 黄金 黄色 黄昏 黄瓜 '
+  + '黄油 黄河 黄豆 周末 周围 周年 周期 周到 周边 周岁 徐徐 孙子 孙女 朱红 胡子 胡说 胡椒 胡同 胡乱 何时 何必 何况 何处 何人 何事 高兴 高考 '
+  + '高铁 高中 高楼 高速 高温 高手 高级 高山 高原 高处 高价 高峰 高端 高尔夫 林子 林业 罗马 罗盘 郑重 谢谢 谢意 谢绝 宋朝 宋词 唐朝 唐诗 '
+  + '许多 许久 许可 许愿 韩国 韩剧 韩语 曾经 曾几何时 肖像 田野 田地 田园 董事 董事会 杜绝 叶子 叶片 程序 程度 程式 苏醒 苏打 丁香 丁点 任务 '
+  + '任何 任意 任性 任期 姜汤 钟表 钟头 钟点 钟声 陆地 陆续 陆军 汪汪 范围 范例 范文 夏天 夏季 夏令营 熊猫 熊孩子 秦朝 段落 雷雨 雷声 雷达 '
+  + '陶瓷 贺卡 顾客 顾虑 顾问 严重 严格 严肃 武器 武术 武汉 莫名 孔雀 汤圆 汤面 汤匙 温度 温暖 温柔 温泉 柳树 乔装 齐全 颜色 '
+  + '骆驼 高分 高潮 高度 高低 高尚 高薪 高傲 高冷 高跟鞋 高利贷 高数 高效 高额 高层 高空 高大 高贵 高雅 高光 高能 高位 高压 高血压 '
+  + '高血糖 高烧 高架 高地 高官 高见 高明 高校 高新 高清 高频 高龄 周遭 周折 周全 周报 周会 周薪 周转 周旋 周密 张扬 张力 张狂 张嘴 '
+  + '罗列 罗汉 梁子 梁柱 谢幕 谢罪 唐突 田径 田间 钟情 钟爱 汪洋 夏日 夏夜 夏装 段位 段子 雷区 雷人 雷阵雨 雷电 雷霆 陶醉 陶艺 顾忌 '
+  + '顾家 顾全 严寒 严父 严冬 严厉 武功 武侠 武林 武力 柳絮 柳条 温饱 温差 温馨 温情 温室 颜值 颜料 齐心 齐刘海 黄牛 黄历 黄梅 黄沙 '
+  + '黄土 胡闹 胡话 胡须 胡萝卜 林间 林荫 何方 何苦 许诺 韩流 熊样 孔明灯 杨梅 贺年 贺词 贺岁 侯门 莫非 丁丁 魏晋 孟婆汤 秦淮 王道 '
+  + '王位 王妃 王冠 陈醋 陈皮 朱砂 潘多拉 杜鹃 杜撰 叶落 叶绿素 姜丝 姜茶 陆路 范儿 范本 乔迁 '
+  // Places, foods and other words a common surname starts (沈阳, 朱古力, 梁祝).
+  + '沈阳 郑州 苏州 徐州 温州 柳州 唐山 黄山 高雄 林芝 吴江 吴兴 周口 周庄 许昌 邵阳 韩城 曹县 武昌 武威 贺州 杨浦 黄浦 黄埔 '
+  + '徐汇 黄冈 黄石 罗湖 汤山 宋庄 孟买 梁山 秦岭 武当 高邮 林州 莫斯科 夏威夷 张家口 张家界 秦皇岛 吴哥窟 吴哥 朱古力 吴语 梁祝 '
+  + '邱比特 黄焖鸡 黄焖 胡辣汤 胡辣 黄桃 黄鱼 黄酒 黄页 何首乌 罗宋汤 高粱 高丽 戴森 宋体 张三 李四 王五 赵六').split(' '));
+const ZH_PLACE = /^(?<prefix>[\p{Script=Han}\dA-Za-z]{1,12}?)(?<kind>小区|花园|公寓|大厦|广场|家园|新村|苑|湾|府|城|村|镇|路|街|巷|弄|号|栋|楼|科技|集团|公司|物流|快递|装饰|装修|文具|律所|事务所|医院|诊所|中学|小学|大学|学院|幼儿园|学校|健身房|酒店|宾馆|餐厅|饭店|咖啡馆|咖啡|银行|超市|书店|药店|店|馆|中心|工作室|俱乐部|社区|合唱团|剧团|舞团|社团|协会|学会|基金会|研究所|研究院|实验室)$/u;
+// A group is named only by a word of its own before its kind (晨钟合唱团, not 高中合唱团).
+const ZH_GROUP = /^(?:合唱团|剧团|舞团|社团|协会|学会|基金会|研究所|研究院|实验室)$/u;
+const ZH_GROUP_GENERIC = /^(?:高中|初中|小学|中学|大学|学校|学院|公司|单位|班级|社区|医院|国家|省|市|区|县|校|化学|物理|生物|计算机|电子|音乐|舞蹈|体育|美术)/u;
+// What starts a deed, not a name (带钥匙, 关空调, 交房租, 考研); and words that
+// make a clause of it (过去才能前进, 不愉快).
+const ZH_VERB_HEAD = /^(?:带|关|开|吃|喝|交|买|卖|拿|充|续|设|打|写|回|存|保存|更新|登录|登记|签|锁|背|告诉|说|发|做|去|来|到|喂|倒|取|浇|拔|付|提醒|预约|报名|看|听|学|练|考|跑|洗|刷|收|寄|送|给|约|问|等|找|帮|换|改|修|装|订|定|申请|缴|接|穿|擦|扔|搬|跟|与|在|被|让|把|算|弄|搞|备份|下载|上传|安装|删|清|查|填|领|退|赶|坐|乘|骑|停|放|戒|减肥|熬|复习|准备|参加|提交|确认|检查|处理|联系|通知|回复|评论|关注|上网|上班|下班|上课|下课|起床|睡|醒)/u;
+// A deed always starts so, even before what names a place (去医院, 取快递).
+const ZH_MOTION_HEAD = /^(?:去|来|到|回|在|给|带|送|取|接|找|跟|与|被|让|把|订|定|约)/u;
+const ZH_CLAUSE_CHARS = /[了很就才要是不没太让被把着吗呢吧啊也还再又]/u;
+const ZH_ABSTRACT_TAIL = /(?:那年|那天|那时|那会儿|时候|那次|计划|心事|事情?|心情|感受|经历|回忆|记忆|情绪|念头|想法|习惯|梦想|目标|任务|安排|打算|承诺|约定|仇恨|恩怨|痛苦|快乐|幸福|悲伤|烦恼|压力|问题|麻烦|不快|伤痛|过往|往事|日子|时光|岁月|青春|童年|恋情|感情|爱情|友情)$/u;
+const ZH_NAMEISH = /^[\p{Script=Han}\dA-Za-z·]{2,14}$/u;
+// A question word makes it a question (忘记密码怎么办).
+const ZH_PLAIN_ASKS = /怎么|什么|哪|谁|几|多少|为什么|如何|怎样|吗|呢|是不是|有没有/u;
+// The Chinese side of factAfter: a word of change, about the user (我), a
+// person (ROLES_ZH, a pronoun) or the thing (公司, 门禁密码); never an
+// instruction (ZH_INSTEAD, 直接, 先, 我们去).
+const ZH_FACT_CHANGE = /不再|不是.{0,8}了|搬|离开|离职|辞职|分手|换了|换成|改成|改为|变成|转学|毕业|退休|去世|不住|不在|不去|不联系|没.{0,4}了|以前|原来|关门|倒闭|卖了|(?:现在|如今|目前)(?:的|是|叫|为|用|住|在)/u;
+// A new value for the thing, whatever names it (车库密码现在是1938).
+const ZH_FACT_VALUE = /现在(?:是|叫|为)|(?:改|换|变)(?:成|为)了?\S/u;
+const ZH_FACT_THING = /^(?:她|他|它|TA|ta)们?|^(?:公司|单位|学校|门禁|密码|地址|号码|邮箱|电话|手机|车牌|办公室|店)/u;
+const ZH_FACT_ORDER = /^(?:就|请|那就|直接|还是|先|再|我们去|咱们|去|用|试试|换个|改天|别|不如)/u;
+// The Chinese side of ownChange: 不是我的…了 (不再是我的…, 已经不是我的…), 以前是我的… (是我以前的…), or
+// 我的…现在是… (改成…, 换成…; 我现在的…是…). 他已经搬走了 or 我搬走了 alone is none.
+const ZH_OWN_CHANGE = /(?:不再是|已经不是)我们?的|不是我们?的[^，,。；;！？!?]{0,8}了|(?:以前|原来|之前|曾经|从前)是我们?的|是我们?(?:以前|原来|之前|从前)的|我们?的[^，,。；;！？!?]{1,8}?(?:(?:现在|如今|目前)(?:是|叫|为)|改成|换成|改为|变成)|我们?(?:现在|如今|目前)的[^，,。；;！？!?]{1,8}?(?:是|叫|为)/u;
+// A lead-in before a request ("Quick one: forget …", "Hey, quick thing: forget …",
+// "另外，请忘掉…"); and words before a request in a sentence's last clause that report,
+// suppose or tell no change.
+const PLAIN_OPENER = /^[^\p{L}\p{N}]*(?:(?:(?:hey|hi|ok(?:ay)?|oh|so|also|and)[\s,]+)*(?:quick (?:one|question|thing)|go ahead and|one (?:more|last) (?:thing|request)|last thing|p\.?s\.?)[\s,:;—–-]+|(?:还有就是|顺便说一下|另外|还有|对了|顺便|然后|最后|好了|好吧|那么|那就)[，,：:\s]*)/iu;
+const LATER_SPEECH = /\b(?:said|says|say|told|tells|asked|asks|goes|wrote|if|when|whether|would|should|could|might|imagine|suppose)\b|说|告诉|问|如果|要是|假如|假设|的话/iu;
+const LATER_SELF = /\b(?:i|i'm|i've|i'd|we|we're|we've)\b|我/iu;
+// What the earlier clause must tell: the user moved, left, quit, broke up (not "I called Brennan").
+const LATER_CHANGE = /\b(?:moved|left|quit|resigned|laid off|got fired|let go|lost (?:my )?job|(?:found|took) a new job|broke up|split up|no longer|any ?more|any longer|stopped|retired|divorced|separated|switched|transferred|changed (?:jobs|employers|companies|schools)|(?:got|started|have) a new job)\b|搬|离开|离职|辞职|分手|不再|不住|不在|转学|毕业|退休|换了|换工作|跳槽/iu;
+// A new person of the user's life named before ("My new dentist is Dr. Oyelaran, so forget the old
+// dentist") tells a change too (LATER_ROLES: not "my new laptop is Thinkpad").
+const LATER_NEW = /\b(?:[Mm]y|[Oo]ur) new (?<role>[\p{L}-]+(?: [\p{L}-]+)?) (?:is|are) (?:(?:[Dd]r|[Pp]rof|[Mm]rs?|[Mm][sx])\.? )?\p{Lu}/u;
+const LATER_ROLES = new Set(('dentist doctor gp therapist landlord landlady boss manager supervisor flatmate roommate housemate neighbour '
+  + 'neighbor partner boyfriend girlfriend husband wife accountant lawyer solicitor mechanic nanny babysitter tutor trainer coach teacher '
+  + 'hairdresser barber vet employer advisor adviser mentor counselor counsellor physio physiotherapist psychiatrist psychologist '
+  + 'pediatrician paediatrician surgeon nurse assistant colleague coworker co-worker friend').split(' '));
+// A clause after a plain Chinese word that tells the user moved or left it (chinese()).
+const ZH_LEFT_PLACE = /搬走|搬出|搬离|搬家|搬到|搬去|搬进|搬来|不住(?:那|这)|离开(?:那|这)|离职|辞职|转学|毕业|关门|倒闭/u;
+// A memory named as where something is kept, in Chinese ("从你的记忆里删掉…").
+const ZH_IN_MEMORY = /(?:从|在)(?:你的?(?:记忆|记录)|记忆)(?:里|中)?/u;
+const ZH_DELETE = new RegExp(String.raw`^${W}*(?:请|麻烦)?(?:你)?(?:帮我)?(?<verb>删掉|删除|清除|去掉|抹掉)(?<object>.*[\p{L}\p{N}_]|.)${W}*$`, 'su');
+// "请删掉你记住的我的工作单位": what the assistant keeps names the memory (删掉 + 你记住的…).
+const ZH_DELETE_KEPT = new RegExp(String.raw`^${W}*(?:请|麻烦)?(?:你)?(?:帮我)?(?:删掉|删除|清除|去掉|抹掉)(?<object>你?(?:记住|记得|记下|保存)了?的(?:.*[\p{L}\p{N}_]|.))${W}*$`, 'su');
+const ZH_KEPT_HEAD = /^你?(?:记住|记得|记下|保存)了?的/u;
+// Famous people, characters, brands and places a common surname starts: no person of the user's life
+// alone (忘掉周杰伦吧, 忘掉孙悟空, 忘掉李宁).
+const ZH_FAMOUS = new Set(('崔健 吕布 郭德纲 郝思嘉 龚自珍 林肯 孟菲斯 孔子 孟子 曹操 曹丕 曹植 刘备 孙权 张飞 赵云 诸葛亮 周瑜 董卓 袁绍 '
+  + '司马懿 司马迁 李白 杜甫 王维 李清照 苏轼 苏东坡 陆游 王安石 欧阳修 曹雪芹 罗贯中 吴承恩 林黛玉 贾宝玉 薛宝钗 王熙凤 宋江 武松 林冲 '
+  + '孙悟空 唐僧 杨贵妃 武则天 秦始皇 唐太宗 李世民 赵匡胤 朱元璋 郑和 林则徐 曾国藩 李鸿章 袁世凯 孙中山 孙文 蒋介石 周恩来 邓小平 '
+  + '刘少奇 朱德 胡锦涛 郭沫若 沈从文 杨绛 张爱玲 徐志摩 林徽因 梁启超 胡适 蔡元培 陈独秀 李大钊 袁隆平 钟南山 杨振宁 李政道 邓稼先 '
+  + '陈景润 周杰伦 王菲 张学友 刘德华 郭富城 张国荣 梁朝伟 周润发 周星驰 李连杰 吴京 刘亦菲 杨幂 赵丽颖 范冰冰 李冰冰 张曼玉 林青霞 '
+  + '王祖贤 邓丽君 王力宏 林俊杰 陈奕迅 蔡依林 周笔畅 李宇春 张靓颖 邓紫棋 薛之谦 华晨宇 王俊凯 王源 吴亦凡 杨洋 胡歌 黄晓明 赵本山 '
+  + '宋丹丹 冯小刚 张艺谋 陈凯歌 姜文 徐峥 沈腾 贾玲 岳云鹏 许巍 汪峰 韩红 孙燕姿 莫文蔚 杨丞琳 罗志祥 吴宗宪 陶喆 蔡健雅 梁静茹 '
+  + '刘若英 任贤齐 张惠妹 姚明 刘翔 孙杨 林丹 丁俊晖 邓亚萍 王楠 张怡宁 许昕 孙颖莎 王楚钦 苏炳添 朱婷 武大靖 马化腾 雷军 任正非 '
+  + '刘强东 李彦宏 王健林 许家印 董明珠 曹德旺 李嘉诚 张一鸣 黄峥 王兴 丁磊 莫言 刘慈欣 韩寒 郭敬明 张嘉佳 韦小宝 令狐冲 杨过 郭靖 '
+  + '黄蓉 张无忌 周芷若 段誉 乔峰 雷锋 乔布斯 乔丹 乔治 温哥华 温莎 齐达内 汤姆 汤姆森 汤普森 范思哲 莫奈 莫扎特 雷诺 卢森堡 卢卡斯 '
+  + '罗斯 罗宾 罗宾汉 罗密欧 夏洛特 夏奈尔 戴安娜 高斯 高迪 雷神 李宁 周大福 周生生 谢瑞麟 张小泉 王老吉 杨国福 苏宁 唐狮 王致和 '
+  + '陈李济 许留山 吴裕泰 雷蛇 罗技 宋城 武夷 曾厝垵').split(' '));
+// The last character of a place, a building or a food, never of a person's name (卢浮宫, 邱园, 邹城,
+// 周黑鸭).
+const ZH_NOT_PERSON_END = /[宫园城鸭鸡鹅馆寺庙塔港岛堡坊铺斋厂站场院局署省市县区州镇乡村屯庄街巷弄桥楼阁]$/u;
+
+// Whether words are a name in title case, not a software, a day or a pronoun.
+function plainName(text) {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.length > 6) return false;
+  let names = 0;
+  for (const [index, word] of words.entries()) {
+    if (index === 0 && NAME_TITLE.test(word) && words.length > 1) continue;
+    if (index > 0 && index < words.length - 1 && NAME_JOINER.test(word)) continue;
+    if (!TITLE_CASE.test(word) || !/\p{Ll}/u.test(word)) return false;
+    const bare = word.replace(/'s$/i, '').toLowerCase();
+    if (PLAIN_TECH.has(bare) || PLAIN_STOP.has(bare)) return false;
+    names += 1;
+  }
+  return names > 0;
+}
+
+// Whether words are a person's name by their form (see PERSON_TITLE above): a title and a name,
+// or two or three words in title case that start with a given name (GIVEN) and name no place,
+// work, event or product; never a famous person, character or brand (FAMOUS_EN).
+function strongName(text) {
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length < 2 || words.length > 4 || !plainName(text)) return false;
+  if (PERSON_TITLE.test(words[0])) return words.length <= 3 && words.slice(1).every(personWord) && !FAMOUS_EN.has(famousKey(words));
+  const names = words.filter((word, index) => !(index > 0 && index < words.length - 1 && PERSON_JOINER.test(word)));
+  if (names.length < 2 || names.length > 3 || !names.every(personWord) || !givenName(names[0])) return false;
+  const last = names.at(-1).toLowerCase();
+  return !THING_TAIL.has(last) && !THING_TAIL_MORE.has(last) && !PLACE_TAIL.has(last) && !FAMOUS_EN.has(famousKey(names))
+    && !FAMOUS_EN.has(famousKey(names.slice(0, 2)))
+    && !names.slice(0, -1).some((word) => THING_HEAD.has(word.toLowerCase()) || PLACE_HEAD.has(word.toLowerCase()));
+}
+
+// A word folded for the fixed lists: lower case, without accents ("José" is "jose", "Bjørn" "bjorn").
+function folded(word) {
+  return String(word).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
+    .replace(/[øœæßłđıþð]/g, (c) => ({ ø: 'o', œ: 'oe', æ: 'ae', ß: 'ss', ł: 'l', đ: 'd', ı: 'i', þ: 'th', ð: 'd' })[c]);
+}
+
+// Whether a word is a given name on the fixed list (GIVEN), a name joined by a hyphen by its first
+// part ("Jean-Luc").
+function givenName(word) {
+  const name = folded(word).replace(/['’]s$/, '');
+  return GIVEN.has(name) || (name.includes('-') && (GIVEN.has(name) || GIVEN.has(name.split('-')[0])));
+}
+
+// The key of a name for FAMOUS_EN: its words folded, without periods or apostrophes, and a title in
+// its short form ("Doctor Strange" is "dr strange", "Captain America" "capt america").
+const FAMOUS_TITLES = { doctor: 'dr', professor: 'prof', captain: 'capt', mister: 'mr' };
+function famousKey(words) {
+  return words.map((word, index) => {
+    const bare = folded(word).replace(/[.'’]/g, '');
+    return index === 0 ? FAMOUS_TITLES[bare] ?? bare : bare;
+  }).join(' ');
+}
+
+// Whether a word is a given name alone, after "all about" or "everything about" (a place, a
+// language or a work as often is not: GIVEN_ALSO_THING).
+function givenAlone(text) {
+  const word = String(text).trim();
+  return /^\S+$/u.test(word) && personWord(word) && givenName(word) && !GIVEN_ALSO_THING.has(folded(word));
+}
+
+// A word of a person's name: in title case, not a function word, a software, a stop word or a
+// possessive ("Ocean's").
+function personWord(word) {
+  const bare = word.toLowerCase();
+  return TITLE_CASE.test(word) && /\p{Ll}/u.test(word) && [...word].length >= 2 && !/'s$/i.test(word)
+    && !NOT_NAME.has(bare) && !PLAIN_TECH.has(bare) && !PLAIN_STOP.has(bare);
+}
+
+// Whether words are a value: a number, a code, an email, a house number and
+// street. A number alone has four digits or more; after a label ("the room
+// number 718") three (`min`). Never a date, an IP address, a version, a
+// round number or a port on a fixed list (PLAIN_NOT_VALUE, PLAIN_PORTS).
+function plainNumber(text, min = 4) {
+  if (PLAIN_EMAIL.test(text)) return true;
+  if (PLAIN_NOT_VALUE.test(text)) return false;
+  if (PLAIN_NUMBER.test(text) && text.length <= 24) {
+    const digits = text.replace(/\D/g, '');
+    return digits.length >= min && !PLAIN_YEAR.test(text) && !PLAIN_PORTS.has(text);
+  }
+  if (PLAIN_CODE.test(text)) return true;
+  const street = /^(?<number>\d{1,5}[A-Za-z]?)\s+(?<name>.+)$/u.exec(text);
+  return Boolean(street) && plainName(street.groups.name);
+}
+
+// Whether an English object is a plain one (see above), with "from your
+// memory" (`memory`) allowing a lower-case name. Only a strong object
+// (strongName, a value, a label) unless `loose`: with the memory named or a
+// change told after it. After "everything about" or "all about" (`about`) a
+// strong object or a given name alone (givenAlone). Without `more`, a strong
+// object is a label or "the old …" only: a name, a given name alone, a name
+// with a home or a group ("the Halberd Choir") and a value alone ("4417",
+// "A100", "10 Downing Street", an email) are none.
+function plainObject(text, memory, loose = memory, about = false, more = true) {
+  const value = text.replace(PLAIN_TAIL, '').trim();
+  const run = PLAIN_ABOUT_RUN.exec(value);
+  const aboutRest = run ? value.slice(run[0].length) : '';
+  if (run && /^\S.*$/u.test(aboutRest)) return plainObject(aboutRest, memory, loose, true, more);
+  if (about && !loose) return plainObject(value, memory, false, false, more) || (more && givenAlone(value));
+  const oldMatch = PLAIN_OLD.exec(value)?.groups;
+  if (oldMatch !== undefined) {
+    const { rest: old, place } = oldMatch;
+    // "the former address on Elm Court": where it was, by name or number.
+    if (place !== undefined && !(plainName(place) || plainNumber(place, 1))) return false;
+    const words = old.toLowerCase().split(/\s+/);
+    const last = words.at(-1);
+    if (last === 'code') return words.length > 1 && CODE_KIND.has(words.at(-2));
+    // "The old variable name", "the old port number": a name or a number of code or work.
+    if (words.length > 1 && /^(?:name|names|number|numbers|address|id)$/.test(last) && words.slice(0, -1).some((word) => CODE_NOUN.has(word))) {
+      return false;
+    }
+    return (loose ? PLAIN_NOUNS : OLD_STRONG).has(last) && !NOT_A_FACT.test(old);
+  }
+  const labelled = PLAIN_LABEL.exec(value)?.groups.rest;
+  if (labelled !== undefined) {
+    return (loose || more || !NAME_LABEL.test(value))
+      && (plainName(labelled) || plainNumber(labelled, 3) || PLAIN_LABEL_CODE.test(labelled));
+  }
+  if (PLAIN_KIND_NOT.test(value)) return false;
+  const kind = PLAIN_KIND_VALUE.exec(value)?.groups.rest;
+  if (kind !== undefined && (plainNumber(kind, 3) || PLAIN_LABEL_CODE.test(kind))) return true;
+  const thing = PLAIN_THE_NOUN.exec(value)?.groups;
+  if (thing !== undefined && ((loose && PLAIN_NOUNS.has(thing.noun)) || ((loose || more) && (HOME_NOUNS.has(thing.noun) || GROUP_KIND.has(thing.noun))))
+    && plainName(thing.name) && !NAME_TITLE.test(thing.name.split(/\s+/)[0])) return true;
+  const named = PLAIN_THE.exec(value)?.groups.rest;
+  if (named !== undefined) {
+    return plainName(named) && !NAME_TITLE.test(named.split(/\s+/)[0])
+      && (loose || (more && GROUP_KIND.has(named.split(/\s+/).at(-1).toLowerCase())));
+  }
+  if ((loose || more) && plainNumber(value)) return true;
+  if (loose ? plainName(value) : more && strongName(value)) return true;
+  if (!memory) return false;
+  const words = value.split(/\s+/).filter(Boolean);
+  return words.length >= 1 && words.length <= 2 && words.every((word) => /^\p{L}[\p{L}\p{M}'-]*$/u.test(word)
+    && !PLAIN_STOP.has(word.toLowerCase()) && !PLAIN_TECH.has(word.toLowerCase()))
+    && !/^(?:the|a|an|this|that|my|our|your)$/i.test(words[0]) && !NOT_A_FACT.test(value);
+}
+
+// Whether a clause after a plain object tells what changed.
+function factAfter(part, zh) {
+  const text = String(part ?? '').trim().replace(END_MARKS, '');
+  if (!text) return true;
+  if (zh) {
+    if (ZH_FACT_ORDER.test(text) || ZH_INSTEAD.test(text) || !ZH_FACT_CHANGE.test(text)) return false;
+    return text.includes('我') || ZH_FACT_THING.test(text) || ZH_FACT_VALUE.test(text) || [...ROLES_ZH, ...ZH_PEOPLE].some((role) => text.startsWith(role));
+  }
+  if (FACT_ORDER.test(text) || FACT_INTENT.test(text)) return false;
+  return (FACT_SELF.test(text) && (FACT_CHANGE.test(text) || factNow(text))) || FACT_THING.test(text);
+}
+
+// Whether a clause tells a new value with "now" after its head (FACT_NOW_HEAD).
+function factNow(text) {
+  const head = FACT_NOW_HEAD.exec(text);
+  return head !== null && /\bnow\b/i.test(text.slice(head.index + head[0].length));
+}
+
+// Whether a clause or a next sentence says a name or a value was the user's own (OWN_NO_LONGER …
+// OWN_NOW_HEAD above; ZH_OWN_CHANGE in Chinese), and gives no instruction.
+function ownChange(part) {
+  const text = fold(String(part ?? '')).trim().replace(END_MARKS, '');
+  if (!text) return false;
+  if (/\p{Script=Han}/u.test(text)) return !ZH_FACT_ORDER.test(text) && !ZH_INSTEAD.test(text) && ZH_OWN_CHANGE.test(text);
+  if (FACT_ORDER.test(text) || FACT_INTENT.test(text)) return false;
+  const was = OWN_NO_LONGER.exec(text) ?? OWN_NOT.exec(text);
+  const noun = was?.groups.noun.split(/\s+/).at(-1).toLowerCase();
+  if (noun !== undefined && !OWN_NOT_NOUN.has(noun) && (PLAIN_NOUNS.has(noun) || LATER_ROLES.has(noun) || ROLES_EN.has(noun) || noun === 'code')) return true;
+  const head = OWN_NOW_HEAD.exec(text);
+  if (head === null) return false;
+  // The thing is a person, a place or a value of the user's life, as above ("my door code", "my
+  // dentist"); never a plan, a favourite or a character ("our destination", "my new villain").
+  const thing = head.groups.thing.split(/\s+/).at(-1).toLowerCase();
+  if (!(PLAIN_NOUNS.has(thing) || LATER_ROLES.has(thing) || ROLES_EN.has(thing) || thing === 'code')) return false;
+  const value = text.slice(head.index + head[0].length);
+  return (head.groups.new !== undefined || /\bnow\b/i.test(head[0] + value)) && VALUES.test(value);
+}
+
+// The plain request of an English object, else null. A clause after it that
+// says it was the user's own (ownChange) lets a name or a value alone be the
+// object (`loose`, as the memory named does); any other clause after it must
+// tell what changed (factAfter). `about`: the object followed "all about"
+// (plainObject). `more`: as plainObject.
+function plainEnglish(target, memory, loose = false, about = false, more = true) {
+  const [first, ...after] = target.split(CLAUSE).map((part) => part.trim());
+  const object = first.replace(PLAIN_TAIL, '').trim();
+  if (!object) return null;
+  // A thing, then its name or number: "the old gym, Ironworks", "the old wifi password, hunter22".
+  const named = after.length === 1 ? after[0].replace(END_MARKS, '') : '';
+  if (named && /^the\s/i.test(object) && (plainName(named) || plainNumber(named) || PLAIN_APPOSITIVE.test(named))) {
+    return plainObject(object, memory, true) ? { target: `${object}, ${named}`, back: false, inChat: false, plain: true, own: true } : null;
+  }
+  if (!after.every((part) => factAfter(part, false))) return null;
+  const own = after.some((part) => ownChange(part));
+  if (!plainObject(object, memory, memory || loose || own, about, more)) return null;
+  return { target: object, back: false, inChat: false, plain: true, own: true };
+}
+
+// The plain Chinese object, cleaned, else null (see ZH_PLAIN_STOP above).
+// Unless the memory is named (`strict` false) only a name or a value (plainZhCore).
+// `strict` without `more`: a value after its kind or a label, or a plate
+// (plainZhCore), and a name with a title only after a label of a person
+// (陈老师这个人).
+function plainZh(object, { strict = false, more = true } = {}) {
+  let value = strip(String(object ?? ''), ZH_EDGES).replace(ZH_PLAIN_TAIL, '');
+  // 关于…的一切, 所有关于…的事.
+  value = strip(value.replace(/^(?:(?:所有|全部|一切)的?)?(?:关于|有关)/u, '').replace(ZH_PLAIN_WHOLE, ''), ZH_EDGES);
+  if (!value || /[我你]/u.test(value)) return null;
+  const called = ZH_CALLED.exec(value)?.groups.value;
+  if (called !== undefined) return /^[\p{Script=Han}A-Za-z·]{1,10}$/u.test(called) && !ZH_PLAIN_STOP.has(called) && !/[我你]/u.test(called) ? value : null;
+  const owned = ZH_OWNED_OLD.exec(value)?.groups;
+  if (owned !== undefined) {
+    const { owner, old: rest } = owned;
+    const thing = /^[A-Za-z]+$/.test(owner) ? !PLAIN_TECH.has(owner.toLowerCase()) : !ZH_PLAIN_HEAD.test(owner) && !ZH_WORK.test(owner) && !ZH_PLAIN_STOP.has(owner);
+    return thing && ZH_PLAIN_NOUNS.test(rest) ? value : null;
+  }
+  const old = ZH_OLD.exec(value)?.groups.rest;
+  if (old !== undefined) {
+    if (ZH_PLAIN_NOUNS.test(old) && !old.includes('的') && [...old].length <= 8) return value;
+    const rest = old.replace(ZH_LABEL_HEAD, '');
+    return rest !== old && plainZhCore(rest, { strict, labelled: true }) ? value : null;
+  }
+  let core = value.replace(ZH_LABEL_TAIL, '');
+  const head = core.replace(ZH_LABEL_HEAD, '');
+  if (head && head !== core) core = head;
+  const kind = ZH_LABEL_TAIL.exec(value)?.[0] ?? '';
+  // A label of a name (这个名字, 名字…), as NAME_LABEL: it needs more said.
+  if (strict && !more && (/名字$/u.test(kind) || /^名字/u.test(value.replace(ZH_LABEL_TAIL, '')))) return null;
+  // A label names what the word is: "tengyue那个邮箱" ("tengyue" in lower case).
+  if (core !== value && /^[a-z0-9][a-z0-9._-]{1,30}$/.test(core)) return value;
+  const entity = core !== value && (kind === '' || ZH_ENTITY_LABEL.test(kind));
+  const titled = core.replace(ZH_TITLE, '');
+  if (titled && titled !== core && (/^[A-Za-z][A-Za-z .'-]*$/.test(titled) || (/^\p{Script=Han}{1,3}$/u.test(titled) && !ZH_PLAIN_HEAD.test(titled)))) {
+    if (strict && !more && !entity) return null;
+    return /^[A-Za-z]/.test(titled) ? (plainName(titled) ? value : null) : value;
+  }
+  return plainZhCore(core, { strict: strict && !entity, labelled: core !== value, more }) ? value : null;
+}
+
+// Whether a Chinese object is a name or a value; after a label (`labelled`) a
+// number of three digits too, and a year or a port. `strict`: only a person,
+// a place or a firm, a Latin name or a value (ZH_PERSON, ZH_PLACE above);
+// without `more`, only a value after its kind or a label (门禁码6628, 8826这个号码)
+// or a plate (浙A7K3M2).
+function plainZhCore(core, { strict = false, labelled = false, more = true } = {}) {
+  const value = String(core ?? '').trim();
+  if (!value) return false;
+  if (/^[A-Za-z][A-Za-z .'&-]*$/.test(value)) return (!strict || more) && plainName(value);
+  if (!labelled && (PLAIN_YEAR.test(value) || PLAIN_PORTS.has(value) || ZH_NOT_VALUE.test(value))) return false;
+  if (ZH_CODE_VALUE.test(value) || ZH_PLATE.test(value)) return true;
+  if (PLAIN_EMAIL.test(value) || ZH_PLAIN_VALUE.test(value)) return !strict || more || labelled;
+  if (labelled && ZH_LABEL_NUMBER.test(value)) return true;
+  if (!ZH_NAMEISH.test(value) || !/\p{Script=Han}/u.test(value) || [...value].length < 2 || value.includes('的') || ZH_PLAIN_ASKS.test(value)) return false;
+  if (ZH_PLAIN_STOP.has(value) || ZH_PLAIN_HEAD.test(value) || ZH_WORK.test(value) || ZH_NOT_A_FACT.test(value)) return false;
+  // A role (老师, 阿姨) is no name, and a word of two characters with 小, 老 or 阿
+  // is one only as zhName() reads it (小李, 阿杰; not 小时, 老歌, 阿里).
+  if (ROLES_ZH.includes(value) || ZH_PEOPLE.includes(value) || ([...value].length === 2 && /^[小老阿]/u.test(value))) return false;
+  if (/[A-Za-z]{2,}/.test(value) && PLAIN_TECH.has(value.replace(/[^A-Za-z]/g, '').toLowerCase())) return false;
+  if (ZH_ABSTRACT_TAIL.test(value)) return false;
+  if (zhPlace(value, strict)) return !strict || more || (labelled && /\d/u.test(value));
+  if (strict) return more && zhPerson(value);
+  return !ZH_VERB_HEAD.test(value) && !ZH_CLAUSE_CHARS.test(value);
+}
+
+// Whether Chinese words are a person's name (ZH_PERSON): never a famous one, nor a word that ends
+// as a place, a building or a food does (ZH_FAMOUS, ZH_NOT_PERSON_END).
+function zhPerson(value) {
+  const given = ZH_PERSON.exec(value)?.groups.given;
+  return given !== undefined && !ZH_GIVEN_NOT.test(given) && !ZH_SURNAME_WORDS.has(value)
+    && !ZH_SURNAME_WORDS.has([...value].slice(0, 2).join('')) && !ZH_FAMOUS.has(value) && !ZH_NOT_PERSON_END.test(value);
+}
+
+// Whether Chinese words name a place or a firm (ZH_PLACE), not a deed (去医院). A kind of one
+// character names a landmark or a street as often (黄鹤楼, 南京路): `strict`, it needs a number
+// (梧桐路18号, 3号楼).
+function zhPlace(value, strict = false) {
+  const found = ZH_PLACE.exec(value)?.groups;
+  if (found === undefined) return false;
+  const { prefix, kind } = found;
+  if ([...kind].length === 1 && ([...prefix].length < 2 || (strict && !/\d/u.test(prefix)))) return false;
+  if (ZH_GROUP.test(kind) && ([...prefix].length < 2 || ZH_GROUP_GENERIC.test(prefix))) return false;
+  if (ZH_PLAIN_HEAD.test(prefix) || ZH_PLAIN_STOP.has(prefix) || ZH_CLAUSE_CHARS.test(prefix) || ZH_MOTION_HEAD.test(prefix)) return false;
+  return !ZH_VERB_HEAD.test(prefix) || [...prefix].length >= 2;
+}
+
+// The plain request of a Chinese object, its clauses after the first one
+// telling what changed, else null. A clause that says it was the user's own
+// (ownChange) lets a name or a value be the object (`more`: 把孟繁星忘了吧，我现在的律师是蔡思远,
+// 忘掉8826，我的门禁码现在是9931); one in the third person (他已经搬走了) does not.
+function plainChinese(target, rest, { strict = false, more = true } = {}) {
+  const [first, ...after] = target.split(/[，,；;]/u);
+  const own = [...after, rest ?? ''].some((part) => ownChange(part));
+  const value = plainZh(first, { strict, more: more || own });
+  if (!value || !after.every((part) => factAfter(part, true)) || (rest !== undefined && !factAfter(rest, true))) return null;
+  return { target: value, back: false, inChat: false, plain: true, own: true };
+}
+
+// Whether the sentence after a plain request leaves it one (factAfter).
+function plainNextOk(next) {
+  const text = withoutEnumerator(String(next ?? '')).trim();
+  if (!text || COURTESY.test(text)) return true;
+  const zh = /\p{Script=Han}/u.test(text);
+  return factAfter(text, zh) || Boolean(english(text) ?? chinese(text));
+}
+
+// Whether the next sentence says a name or a value was the user's own ("She's not my neighbour
+// anymore."; ownChange), never thanks alone nor a change told in the third person ("He moved.").
+function changeNext(next) {
+  const text = withoutEnumerator(String(next ?? '')).trim().replace(END_MARKS, '');
+  return /[\p{L}\p{N}]/u.test(text) && !COURTESY.test(text) && ownChange(text);
+}
+
+// A name or a value before 你忘掉 (ZH_TOPIC: "唐一帆这个人你忘掉吧"), else null.
+// `more`: as plainZh; a label before 你 (这个人) lets a name be the object.
+function zhTopic(text, { more = true } = {}) {
+  const found = ZH_TOPIC.exec(String(text ?? '').trim())?.groups;
+  const value = found === undefined ? null : plainZh(found.object, { strict: true, more: more || (found.label !== undefined && found.label !== '这个名字') });
+  return value ? { target: value, back: false, inChat: false, plain: true, own: true } : null;
+}
+
+// A plain request in the last clause of a sentence, after a clause in the
+// first person that tells a change (laterRequest above), else null: a strong
+// object or a request about the user's own. With `prior` the change is told in
+// the sentence before ("I moved. Forget my old address."), or in one of the
+// last sentences of the previous message. A name or a value alone is no request
+// here, whatever the change names ("I broke up with Jonah. Forget Jonah.").
+function laterRequest(piece, prior) {
+  const text = String(piece ?? '');
+  const quoted = (words) => /["“”‘’`「」『』]/u.test(words) || /'\S/.test(words.replace(/\b\w+'(?:s|t|m|re|ve|ll|d)\b/gi, ''));
+  if (quoted(text)) return null;
+  const zh = /\p{Script=Han}/u.test(text);
+  let last = text;
+  let earlier = String(prior ?? '').trim().replace(/(?<![.!?;。！？；])[.!?;。！？；]+$/u, '');
+  if (prior === undefined) {
+    // The clauses, without the spaces next to their commas (each space is read once).
+    const parts = zh ? text.split(/[，,；;]/u) : text.split(/[,;]/u).map((part, at, all) => {
+      const start = at > 0 ? part.trimStart() : part;
+      return at < all.length - 1 ? start.trimEnd() : start;
+    });
+    if (parts.length < 2) return null;
+    last = parts.at(-1);
+    earlier = parts.slice(0, -1).join(' ');
+  } else if (!earlier || quoted(earlier) || /\p{Script=Han}/u.test(earlier) !== zh) {
+    return null;
+  }
+  const role = zh ? undefined : LATER_NEW.exec(earlier)?.groups.role.split(' ').at(-1).toLowerCase();
+  const renamed = role !== undefined && (LATER_ROLES.has(role) || ROLES_EN.has(role));
+  if (!(renamed || (LATER_SELF.test(earlier) && LATER_CHANGE.test(earlier))) || LATER_SPEECH.test(earlier) || FACT_INTENT.test(earlier)) return null;
+  // A strong object needs nothing more ("I moved, so forget the door code 1745"), nor does a
+  // request about the user's own ("I moved, so forget my old address", 我搬家了，忘掉我的旧地址).
+  const strong = zh ? chinese(last, { more: false }) : english(last, { more: false });
+  if (strong && !strong.back && strong.target) return strong.plain ? strong : { ...strong, own: true };
+  return null;
+}
 
 const fold = (text) => text.replace(/[’ʼ]/g, "'");
 
@@ -469,24 +1554,48 @@ function objectOf(raw) {
 
 // The object of an English request sentence, whether it refers back and
 // whether the service's in-chat check reads it the same way, else null.
-function english(sentence) {
+// `loose`: a single name in title case may be the object (plainEnglish).
+// `more`: a name or a value alone may be the object (plainObject); "delete
+// everything you know about" names the memory, so one may follow it always.
+function english(sentence, { loose = false, more = true } = {}) {
   const text = fold(sentence).trim();
+  // The memory named first (LEAD_MEMORY), before a request about the user's own: only the
+  // plugin reads it so.
+  const lead = LEAD_MEMORY.exec(text);
+  if (lead) {
+    const rest = text.slice(lead[0].length).replace(/(?<![\s.!。！])[\s.!。！]+$/u, '');
+    const found = SPEAKER.test(rest) ? english(`${rest} from your memory`, { loose }) : null;
+    return found && !found.back ? { ...found, inChat: false } : null;
+  }
   const namesMemory = NAMES_MEMORY.test(text);
   let verb;
   let match = FORGET.exec(text);
   if (match) verb = 'forget';
   else if ((match = REMEMBER.exec(text))) verb = 'remember';
   else if ((match = RECORD.exec(text))) verb = 'record';
+  else if ((match = DELETE_KNOWN.exec(text))) verb = 'known';
   else if ((match = WANT_NOT.exec(text))) verb = 'want';
   else return null;
   const politeText = (match.groups.polite ?? '').trim().toLowerCase();
   if (text.endsWith('?') && !/^(can|could|would)/.test(politeText)) return null;
   const polite = politeText.length > 0;
-  if (verb === 'forget' && match.groups.verb.toLowerCase().endsWith('about') && !(polite || namesMemory)) return null;
+  // A quote before the verb ("\"Forget Me Not\" is my favorite song") quotes words.
+  if (/^[^\p{L}\p{N}]*["“”'‘’`]/u.test(text)) return null;
+  // "Forget about …" asks only when polite or naming the memory; a plain
+  // name or value also with "all about" or a closing please ("forget about
+  // Ravensworth, please", "Forget all about Lucan."). "All about" asks as
+  // "everything about" does: a single name may be its object.
+  let plainOnly = false;
+  const aboutAll = verb === 'forget' && /\ball about$/i.test(match.groups.verb);
+  if (verb === 'forget' && match.groups.verb.toLowerCase().endsWith('about') && !(polite || namesMemory)) {
+    if (!(/\ball about$/i.test(match.groups.verb) || CLOSING.test(text))) return null;
+    plainOnly = true;
+  }
   const verbText = match.groups.verb;
+  const takesMore = more || verb === 'known';
   // Forms the service's in-chat check does not read: "don't ever remember",
   // "could you please not remember", "I don't want you to remember …".
-  const serviceForm = verb !== 'want' && !/\bever\b|^not\b/i.test(verbText);
+  const serviceForm = verb !== 'want' && verb !== 'known' && !/\bever\b|^not\b/i.test(verbText);
   // "Can you not remember my name? I told you twice." is a complaint: only
   // "… please not remember …" asks.
   if (verb === 'remember' && /^not\b/i.test(verbText) && !/\bplease\b/.test(politeText)) return null;
@@ -519,7 +1628,10 @@ function english(sentence) {
     break;
   }
   const head = SAID_HEAD.exec(target);
-  if (head && !SPEAKER.test(target.slice(head[0].length)) && CONVERSING.test(target)) return null;
+  if (head && !SPEAKER.test(target.slice(head[0].length)) && CONVERSING.test(target)) {
+    // "everything you know about Halvorsen" names someone (plainEnglish).
+    return PLAIN_ABOUT.test(target) ? plainEnglish(target, namesMemory, loose, aboutAll, takesMore) : null;
+  }
   if (RETRACTION.test(target)) {
     // "Forget that I asked you for X" names X; "forget (what) I asked",
     // "forget that I asked, just answer" and a change of instructions
@@ -537,26 +1649,45 @@ function english(sentence) {
   if (NOT_A_FACT.test(target) || SAID_WHOLE.test(target) || DISPUTE.test(target)) return null;
   const [clause, ...after] = target.split(CLAUSE);
   if (after.some((part) => REPLACED.test(part)) || USE_INSTEAD.test(target)) return null;
-  if (target.split(/\s+/).filter(Boolean).length < 2) return null;
   const own = namesMemory || SPEAKER.test(clause) || TOLD.test(clause);
   const plural = PLURAL.test(clause) && !VAGUE.test(clause) && terms(clause).size >= PLURAL_MIN_TERMS;
-  if (!(own || plural || namedOwner(clause))) return null;
+  // A name or a value without "my" (plainEnglish above).
+  if (plainOnly || target.split(/\s+/).filter(Boolean).length < 2 || !(own || plural || namedOwner(clause))) {
+    return plainEnglish(target, namesMemory, loose, aboutAll, takesMore);
+  }
+  // "Delete everything you know about …" names a fact of the user's only in what it is about, before
+  // "and" or "then": words of the user's after them give an instruction ("Delete everything you
+  // know about Roman emperors and quiz me.").
+  if (verb === 'known' && !SPEAKER.test(clause.split(/\s(?:and|then)\s/i)[0])) return null;
   const kept = beforeNewFact(target, false);
   return { target: kept, back: false, inChat: serviceForm && own && kept === target && !closed };
 }
 
 // The object of a Chinese request sentence, else null (as english()). The
 // service reads the plain forms, not 把…忘掉, a bare 不要记 or a reference back.
-function chinese(sentence) {
-  const text = sentence.trim();
+// `more`: as plainZh; without it 关于…的一切 takes a label only.
+function chinese(sentence, { loose = false, more = true } = {}) {
+  // "从你的记忆里删掉…", "把…从你的记忆里删除", "删掉你记住的…": the memory is named.
+  const keptBy = ZH_DELETE_KEPT.exec(sentence.trim());
+  const memory = ZH_IN_MEMORY.test(sentence) || keptBy !== null;
+  const text = keptBy ? `删掉${keptBy.groups.object.replace(ZH_KEPT_HEAD, '')}` : sentence.trim().replace(ZH_IN_MEMORY, '');
   const plain = ZH.exec(text);
   if (ZH_YOU_FORGOT.test(text)) return null;
-  const match = plain ?? ZH_BA.exec(text) ?? ZH_LE.exec(text);
+  const direct = memory ? ZH_DELETE.exec(text) : null;
+  const ba = plain ? null : ZH_BA.exec(text);
+  const le = plain || ba ? null : ZH_LE.exec(text) ?? ZH_LE_POLITE.exec(text);
+  const match = plain ?? ba ?? le ?? direct;
+  // A bare 忘记 or 忘了 also tells what the user forgot (plainZh).
+  const weak = !memory && (Boolean(le) || plain?.groups.verb === '忘记');
   if (!match) return null;
   let object = match.groups.object ?? match.groups.deleted ?? '';
   // 删掉, 删除, 清除: only a memory ("把你记住的我的地址删掉"), never work.
-  const deletes = match.groups.deleted !== undefined || (match !== plain && /^[删清]/u.test(match.groups.verb ?? ''));
-  if (deletes && match.groups.deleted === undefined) {
+  const deletes = match.groups.deleted !== undefined || match === direct || (match !== plain && /^[删清]/u.test(match.groups.verb ?? ''));
+  // Without the memory named (从记忆里, 删除…的记忆, 不要记住) or 关于…的一切, 忘掉,
+  // 忘记 and 忘了 also tell of a mood or a deed (忘掉孤独吧): only a name or a value (plainZh).
+  const about = /^(?:关于|有关)\S*的(?:一切|所有事情?|所有信息|全部)$/u.test(strip(object, ZH_EDGES).replace(ZH_PLAIN_TAIL, ''));
+  const strict = !loose && !(about && more) && !memory && !deletes && !/^(?:不要|别|不用)/u.test(match.groups.verb ?? '');
+  if (deletes && match.groups.deleted === undefined && !memory) {
     object = strip(object, ZH_EDGES);
     if (!(ZH_MEMORY_HEAD.test(object) || ZH_MEMORY_TAIL.test(object))) return null;
     object = object.replace(ZH_MEMORY_HEAD, '').replace(ZH_MEMORY_TAIL, '');
@@ -567,7 +1698,10 @@ function chinese(sentence) {
   let target = strip(object, ZH_EDGES);
   target = strip(target.replace(/^(?:关于|有关)/, ''), ZH_EDGES);
   // 把…忘掉 followed by a clause: only a clear replacement ("把我的旧地址忘掉，现在我住在杭州").
-  if (match.groups.rest !== undefined && !replaces(target, match.groups.rest, true)) return null;
+  if (match.groups.rest !== undefined && !replaces(target, match.groups.rest, true)) {
+    // A plain name or value, and what changed: "把孟繁星忘了吧，我现在的律师是蔡思远".
+    return target.includes('我') ? null : plainChinese(target, match.groups.rest, { strict, more });
+  }
   // "忘记我的密码了": "(I) forgot my password"; "你忘记我的生日了吗", "你忘记我的生日了吧".
   if (plain && ZH_FORGOT.test(plain.groups.verb ?? '') && ZH_FORGOT_NP.test(target) && !ZH_POLITE.test(text)) return null;
   if (ZH_YOU_ASKED.test(text) && (ZH_ASKED_END.test(text) || (ZH_GUESS_END.test(text) && ZH_FORGOT_NP.test(target)))) return null;
@@ -589,15 +1723,32 @@ function chinese(sentence) {
   if (ZH_NOT_A_FACT.test(target)) return null;
   if (target.split(/[，,；;]/).slice(1).some((part) => ZH_INSTEAD.test(part))) return null;
   if (ZH_SAID_RESET.test(target.replace(ZH_PARTICLES, ''))) return null;
+  // A name or a value without 我 in the first clause (plainChinese above).
+  const first = target.split(/[，,；;]/u)[0];
+  if (!first.includes('我') && !zhNamed(target)) {
+    // "忘记吃药了", "忘记交房租了": "(I) forgot to …".
+    if (weak && ZH_FORGOT_END.test(text)) return null;
+    const found = plainChinese(target, undefined, { strict, more });
+    if (found) return found;
+    // A word without 我 there is the object, not a clause about the user (忘掉北京吧，我们去三亚 asks
+    // nothing). After a clause in the first person that tells the user left it, or a change of a
+    // name or a value, the sentence is read as any other, with all its words (忘掉宁波，我不住那儿了).
+    const changes = target.split(/[，,；;]/u).slice(1).filter((part) => part.includes('我') && factAfter(part, true));
+    const told = changes.some((part) => ZH_LEFT_PLACE.test(part)) || (changes.length > 0 && plainZh(first, { strict, more: true }) !== null);
+    if (plainZh(first) && !told) return null;
+  }
   if (target.includes('我') && [...target].length >= 3) {
     const kept = beforeNewFact(target, true);
     return { target: kept, back: false, inChat: Boolean(plain) && kept === target && !closed && !/(?:不要|别|不用)(?:再)?记$/.test(plain.groups.verb ?? '') };
   }
   // Another person, by name: "小李的名字", "阿杰" (a particle such as 吧 left out).
+  return zhNamed(target) ? { target: target.replace(ZH_PARTICLES, ''), back: false, inChat: false } : null;
+}
+
+function zhNamed(target) {
   const named = target.replace(ZH_PARTICLES, '');
   const owner = ZH_NAMED.exec(named)?.groups.owner;
-  if ((owner !== undefined && zhOwner(owner)) || zhName(named)) return { target: named, back: false, inChat: false };
-  return null;
+  return (owner !== undefined && zhOwner(owner)) || zhName(named);
 }
 
 /**
@@ -632,17 +1783,59 @@ export function detectForgetRequests(text, { previous = '' } = {}) {
   let before = '';
   const pieces = sentences(content);
   for (const [index, piece] of pieces.entries()) {
-    let hit = english(piece) ?? chinese(piece);
+    // A name or a value alone is no request: "Forget Dr. Mario.", "Forget A100." or 忘掉陆家嘴
+    // drop a game, a product or a place from the talk as often. It is one with the memory named, a
+    // clause after it that says it was the user's own (below), never after words before it that
+    // only say the user left it.
+    let hit = english(piece, { more: false }) ?? chinese(piece, { more: false });
     // After a list marker ("③ Please forget …"), a time frame ("From now
-    // on, …", "以后…") or 你能不能. The service's in-chat check does not read
-    // such a request, so it is the plugin's alone.
+    // on, …", "以后…"), 你能不能 or a lead-in ("Quick one:", 另外); in the
+    // last clause after the value is named (laterRequest). The service's
+    // in-chat check does not read such a request, so it is the plugin's alone.
     if (!hit) {
-      const later = withoutEnumerator(piece).replace(LATER, '');
+      const later = withoutEnumerator(piece).replace(PLAIN_OPENER, '').replace(LATER, '');
       const keyi = ZH_ASK_KEYI.exec(later);
-      const body = keyi && ZH_MA_END.test(later) ? later.slice(keyi[0].length).replace(ZH_MA_END, '') : later.replace(ZH_ASK, '');
-      const listed = body !== piece ? english(body) ?? chinese(body) : null;
+      const want = ZH_WANT_YOU.exec(later);
+      const wantNot = ZH_WANT_NOT.exec(later);
+      // "我想让你忘了顾言" asks as "请忘了顾言" does, "我不想让你记住…" as "请不要记住…".
+      const body = keyi && ZH_MA_END.test(later) ? later.slice(keyi[0].length).replace(ZH_MA_END, '')
+        : want ? `请${later.slice(want[0].length)}` : wantNot ? `请不要${later.slice(wantNot[0].length)}`
+          : later.replace(ZH_ASK, '');
+      const listed = (body !== piece ? english(body, { more: false }) ?? chinese(body, { more: false }) : null) ?? laterRequest(piece)
+        ?? zhTopic(later, { more: false });
       if (listed) hit = { ...listed, inChat: false };
     }
+    // A name or a value alone before a sentence that says it was the user's
+    // own ("Please forget Elspeth. She's not my neighbour anymore.": ownChange,
+    // plainEnglish's `loose`).
+    if (!hit && changeNext(pieces[index + 1])) {
+      const found = english(withoutEnumerator(piece).replace(PLAIN_OPENER, '').replace(LATER, ''), { loose: true });
+      if (found?.plain) hit = { ...found, inChat: false };
+    }
+    // After a sentence in the first person that tells a change, a strong object or a request
+    // about the user's own ("I moved. Forget my old address."), as within one sentence.
+    if (!hit && index > 0) {
+      const found = laterRequest(withoutEnumerator(piece).replace(PLAIN_OPENER, '').trim(), pieces[index - 1]);
+      if (found) hit = { ...found, inChat: false };
+    }
+    // A request that opens the message, after one of the last sentences of the user's previous
+    // message ("I moved." then "Forget my old address."), as after a sentence before it in the
+    // same message.
+    if (!hit && index === 0 && String(previous ?? '').trim()) {
+      const request = withoutEnumerator(piece).replace(PLAIN_OPENER, '').trim();
+      for (const told of sentences(String(previous)).slice(-3).reverse()) {
+        const found = laterRequest(request, told);
+        if (found) {
+          hit = { ...found, inChat: false };
+          break;
+        }
+      }
+    }
+    // A quoted line ("> Forget Greta Olsen.") quotes words: it makes no plain request.
+    if (hit?.plain && /^\s*>/.test(piece)) hit = null;
+    // A plain request stays one only before a sentence that tells what
+    // changed, thanks, or asks again (plainNextOk).
+    if (hit?.plain && !plainNextOk(pieces[index + 1])) hit = null;
     const next = withoutEnumerator(pieces[index + 1] ?? '');
     if (hit && !hit.back && (NEXT_INSTEAD.test(next) || ZH_INSTEAD.test(next))) hit = null;
     if (hit && (RESET.test(next) || ZH_RESET.test(next))) {
@@ -663,7 +1856,7 @@ export function detectForgetRequests(text, { previous = '' } = {}) {
     }
     if (statement) {
       const value = bounded(statement);
-      const ownTurn = !inChat && before.trim().length > 0;
+      const ownTurn = !inChat && (before.trim().length > 0 || Boolean(hit?.own));
       const known = found.find((request) => request.statement === value);
       if (known) {
         known.inChat ||= inChat;

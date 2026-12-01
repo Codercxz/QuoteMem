@@ -51,6 +51,24 @@ function held(child) {
   return child;
 }
 
+// A pid no process has now: that of a program that ran and ended (Windows
+// may give it to another process at once; then the next one is tried).
+function freePid() {
+  const taken = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error.code === 'EPERM';
+    }
+  };
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const pid = Number(spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }).stdout.trim());
+    if (Number.isInteger(pid) && pid > 0 && !taken(pid)) return pid;
+  }
+  throw new Error('no free pid found');
+}
+
 // The stub `uvx`: records its pid and arguments, then (after STUB_DELAY_MS)
 // plays the service on the port it was given: it writes its token to the
 // data folder and answers /health and /memory/search for that token only.
@@ -682,7 +700,7 @@ async function olderService(box, port, seen, release) {
   if (release !== null) {
     const { bootTime } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
     fs.writeFileSync(path.join(box.home, '.quotemem', 'service.lock'), JSON.stringify({
-      pid: old.pid, startedAt: Date.now() - 60_000, nonce: `n-${old.pid}`, url: `http://127.0.0.1:${port}`, release, boot: bootTime(),
+      pid: old.pid, startedAt: Date.now(), nonce: `n-${old.pid}`, url: `http://127.0.0.1:${port}`, release, boot: bootTime(),
     }), { mode: 0o600 });
   }
   await waitFor(async () => {
@@ -816,7 +834,7 @@ test('a changed host name does not make the local service foreign', async () => 
   assert.equal(stop.stopped, true, stop.message);
   assert.ok(ended(service));
   // A dead instance recorded under the old name is replaced, not kept for hours.
-  fs.writeFileSync(lockFile, JSON.stringify({ host: 'old-name.local', boot: bootTime(), pid: service.pid, startedAt: Date.now() - 10 * 60_000, nonce: 'nH2', url: settings.url }), { mode: 0o600 });
+  fs.writeFileSync(lockFile, JSON.stringify({ host: 'old-name.local', boot: bootTime(), pid: freePid(), startedAt: Date.now() - 10 * 60_000, nonce: 'nH2', url: settings.url }), { mode: 0o600 });
   auto.resetAutostartMemo();
   assert.equal(auto.ensureService(settings, { env }).state, 'started');
   await waitFor(() => starts(box).length === 2, LAUNCH_MS, 'the new start');
@@ -839,6 +857,45 @@ test('Windows: the service is stopped with what it started, in one step that rea
   await waitFor(() => ownProcesses(mark, { pids: [kid] }).length === 0, 10_000, 'the process it started to stop');
   assert.equal(ended(other), false, 'the other program still runs');
   stopChild(other);
+});
+
+test('Windows: a process that got the service\'s pid after the service was recorded is left; what the service starts while it is stopped is stopped too', { skip: !windows && 'Windows only (POSIX stops the process group)' }, async () => {
+  // A `quotemem serve` started after the record was written is not the recorded service.
+  const recorded = Date.now() - 60_000;
+  const later = held(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', `${mark}-later`, 'quotemem', 'serve'], { stdio: 'ignore', windowsHide: true }));
+  await sleep(300);
+  assert.equal(auto.stopServiceTree(later.pid, recorded), 'other');
+  await sleep(500);
+  assert.equal(ended(later), false, 'the later process runs on');
+  assert.equal(auto.stopServiceTree(later.pid, Date.now()), 'stopped', 'recorded after its start: it is the one');
+  await waitFor(() => ended(later), 5000, 'it to stop');
+  // `quotemem stop` with such a record: the lock goes, the process stays.
+  const box = sandbox();
+  const lockFile = path.join(box.home, '.quotemem', 'service.lock');
+  const { bootTime } = await import(pathToFileURL(path.join(CORE, 'proc.mjs')).href);
+  const again = held(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', `${mark}-again`, 'quotemem', 'serve'], { stdio: 'ignore', windowsHide: true }));
+  await sleep(300);
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: again.pid, startedAt: recorded, nonce: 'nL', boot: bootTime() }), { mode: 0o600 });
+  const stop = await auto.stopService({ HOME: box.home, USERPROFILE: box.home }, { waitMs: 1000 });
+  assert.equal(stop.stopped, false, stop.message);
+  assert.match(stop.message, /is not running \(another process has its pid now\)/);
+  assert.equal(fs.existsSync(lockFile), false);
+  assert.equal(ended(again), false);
+  stopChild(again);
+  // A service that keeps starting processes (outside its job, as uvx starts
+  // the service): none started between the read of its tree and its stop
+  // is left running.
+  const busyMark = `${mark}-busy`;
+  const script = `const cp = require('node:child_process'); let n = 0; setInterval(() => { if (n++ < 30) cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)', ${JSON.stringify(busyMark)}], { detached: true, stdio: 'ignore', windowsHide: true }).unref(); }, 50); setInterval(() => {}, 1000);`;
+  const busy = held(spawn(process.execPath, ['-e', script, 'quotemem', 'serve'], { stdio: 'ignore', windowsHide: true }));
+  await waitFor(() => ownProcesses(busyMark).length >= 4, 15_000, 'the busy service to start processes');
+  assert.equal(auto.stopServiceTree(busy.pid, Date.now()), 'stopped');
+  await waitFor(() => ended(busy), 5000, 'the busy service to stop');
+  await sleep(1000);
+  const left = ownProcesses(busyMark);
+  stopOwn(busyMark);
+  assert.deepEqual(left, [], 'no process it started is left');
 });
 
 test('a start that lost its lock, or could not record itself, stops the process it started, and only that one', async () => {

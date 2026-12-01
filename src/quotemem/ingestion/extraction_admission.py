@@ -96,6 +96,8 @@ from quotemem.core.extraction_records import (
     MergeV1,
 )
 from quotemem.core.extraction_template_v50 import WORKFLOW_EXTRACTION_TEMPLATE_V50
+from quotemem.core.forget_left import late_ask, told_after
+from quotemem.core.forget_reword import replaced_values, reworded_statement
 from quotemem.core.identity import canonical_json
 from quotemem.core.name_forms import name_located, name_pattern
 from quotemem.core.naming_syntax import NEUTRAL_KINDS
@@ -887,19 +889,227 @@ def _reported(quote: _Quote) -> bool:
         part.kind in _REPORTED_KINDS for part in quote.source.run.parts)
 
 
+_EMAIL_VALUE = r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"
+_YEARS = r"(?!(?:19|20)\d\d\s*[-–]\s*(?:19|20)?\d\d(?!\d))"
+"""No span of years ("2019 - 2020", "2021-2023", "2019-20"): two years joined by a dash."""
+_VALUE = (
+    rf"(?:(?<![\w.+-]){_EMAIL_VALUE}"
+    r"|(?<![\w-])(?=[\w-]*[A-Za-z])(?=(?:[A-Za-z-]*\d){3})[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+    rf"|(?<![\w-]){_YEARS}\d[\d -]{{3,}}\d|\b(?:pin|code|number)\s+\d{{4}}\b)")
+"""A value an ask names: an e-mail address, read from where its run of address characters
+begins, a code of letters and three digits or more, a number of five digits or more that is no
+span of years (`_YEARS`), a code or PIN of four."""
+_LATER = (r"(?![^,;:]*\b(?:when|once|after|before|until|tonight|tomorrow|today|later"
+          r"|this\s+(?:week(?:end)?|evening|afternoon|morning))\b)")
+"""No word in the rest of a clause saying when to do it ("when you close it", "after the
+merge", "tonight"): an ask about what comes later is a task, not one to the memory."""
+_OLD_KIND = (
+    r"(?:old|previous|former|ex-?)\s*+(?:[\w-]+\s++){0,2}?(?:number|e-?mail|address|plate"
+    r"|licen[cs]e|passport|id|iban|pin|password|postcode|zip)\b"
+    r"(?:\s++(?:(?:at|in|on|of|is)\s++)?(?-i:[A-Z0-9])[^,;:.!?]*?)?"
+    r"(?=\s*+(?:please\b|[,;:.!?]|$))")
+"""An old value of the user's by its kind, alone or with its value, that ends the ask
+("previous phone number", "old licence plate KX19 BHT", "former address at 9 Linden Row").
+A kind that names a thing of theirs rather than a value ("my old Gmail account", "my old
+phone", "my old code") asks only with its value (`_OWN_VALUE`: "my old account 4471
+2290")."""
+_OWN_VALUE = (
+    rf"(?:(?:my|our)\s++{_LATER}(?:{_OLD_KIND}|[^,;:]*?{_VALUE})"
+    rf"|{_LATER}(?:e-?mail\s++(?:address\s++)?)?{_EMAIL_VALUE})")
+"""What a plain ask to delete names as the user's own: an old thing of theirs by its kind
+(`_OLD_KIND`), a value of theirs (`_VALUE`), or an e-mail address; never with a word saying
+when to do it (`_LATER`)."""
+_OLD_VALUE = rf"{_LATER}(?:old|previous|former)\s++[^,;:]*?{_VALUE}"
+"""A value told as the old one ("the old one 07700 900123"), never with a word saying when to
+forget it."""
+_PLAN = (
+    r"(?:(?:the|our|my|this|that|next|tonight['’]?s|today['’]?s|tomorrow['’]?s"
+    r"|(?:mon|tues|wednes|thurs|fri|satur|sun)day['’]?s?)\s+)*"
+    r"(?:dinner|lunch|breakfast|brunch|meeting|meetup|party|barbecue|bbq|picnic|concert|show"
+    r"|movie|film|game|match|trip|holiday|vacation|plans?|call|date|appointment|reservation"
+    r"|booking|class|lesson|practice|session|walk|hike|drinks|coffee|outing|visit|interview"
+    r"|tonight|tomorrow|today)"
+    r"(?=\s*(?:[,.;:!?]|$)|\s+(?:tonight|today|tomorrow|this|next|on|at|with|to|in|for|later)\b)"
+    r"(?![^.!?]*\b(?:told|said|mentioned|shared)\s+(?:you|it)\b)")
+"""A plan or an event the user calls off ("dinner tonight", "the barbecue on Sunday", "our
+trip to Rome"): "Forget dinner tonight, I'm too tired." asks no forget, unless the user names
+what they told ("the dinner party story I told you"). A thing of theirs it names is no plan
+("my date of birth", "my game ID 4471")."""
+_HAN_PLAN = (
+    r"(?:今晚|今天|明天|昨天|周[一二三四五六日末]|星期[一二三四五六日天]|这周|下周|周末|晚上)?"
+    r"的?(?:聚餐|聚会|饭局|会议|开会|约会|旅行|旅游|行程|计划|安排|派对|晚饭|午饭|早饭|电影"
+    r"|比赛|演出|活动)")
+"""A plan or an event a Han sentence calls off ("忘掉今晚的聚餐吧")."""
+_SET_ASIDE = (
+    r"(?:[A-Z][\w-]*['’]s\b|(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|(?:jan|febr)uary\b"
+    r"|march\b|april\b|may\b|june?\b|july?\b|august\b|(?:septem|octo|novem|decem)ber\b)")
+"""What "Forget ..." sets aside rather than asks the memory to forget, when it names no value:
+someone's thing ("Mia's party"), a day or a month ("Forget Tuesday.")."""
+_HAN_SET_ASIDE = (r"(?:(?:这|那)(?:件|个)?(?:事情?)?|它|过去)"
+                  r"(?:给)?(?:忘|删|吧|[，,。；;！!？?\s]|$)")
+"""A Han object that names nothing of its own, which a Han opener sets aside: "it", "this
+(matter)", "that (matter)", "the past" ("忘掉过去吧，我们重新开始。", "把这事忘了吧，...")."""
+_HAN_VALUE = (r"(?:(?<![0-9A-Za-z])(?=[0-9A-Za-z]*[A-Za-z])(?=(?:[A-Za-z]*\d){3})[0-9A-Za-z]+"
+              r"|\d{5,}|@)")
+"""A value in Han text: a code of Latin letters and three digits or more, a number of five
+digits or more, or an e-mail address ("京A88888", "13800138000"; never "2019年")."""
+_HAN_OBJECT = r"(?:(?!忘|删)[^，,。；;！!？?])*?"
+"""The words of a Han request's object up to its verb of forgetting or deleting."""
+_HAN_OWN = rf"(?={_HAN_OBJECT}(?:我|以前|之前|原来|曾经|旧|{_HAN_VALUE}))"
+"""An object of a Han ask to forget that names the user's own or former thing, or a value
+("我的旧车牌", "以前的老板"): never one that names only a thing ("这周的会议纪要", "2019年")."""
+_OPEN_ASK = re.compile(
+    r"^\W*+(?:(?:ok(?:ay)?|so|also|and|now|please|kindly|(?:can|could|would) you)[\s,]++)*"
+    rf"(?:forget\s++(?!(?:about\s+)?{_PLAN})(?:about\s++)?(?:the\s++)?"
+    rf"(?={_OWN_VALUE}|{_OLD_VALUE})"
+    r"|(?:delete|erase|remove|drop|wipe|scrub)\s++\S.*?(?<!\s)\s++from\s++"
+    r"(?:(?:your\s++)?(?:memory|memories|records?|notes)|what\s++you\s++(?:know|remember))\b"
+    rf"|(?:do\s++not|don['’]?t)\s++remember\s++(?=(?:my|our)\s++[^,;:]*?{_VALUE})"
+    r"\S.*?\bany\s?(?:more|longer)\b"
+    rf"|(?:delete|erase|remove|wipe|scrub)\s++(?:the\s++)?(?={_OWN_VALUE})"
+    r"(?![^,;:]*\s(?:from|on|in|off|out\s+of)\s+(?:the|my|our|a|an|his|her|their|(?-i:[A-Z]))"
+    r"[\w\s])"
+    r"(?![^,;:]*\s(?:from|off|out\s+of)\s+"
+    r"(?!(?:your\s+)?(?:memory|memories|records?|notes|what\s+you)\b)\w))"
+    rf"|^\W*(?:请|麻烦你?)?你?(?:帮我)?(?:忘掉(?!了|{_HAN_PLAN}|{_HAN_SET_ASIDE}){_HAN_OWN}"
+    rf"|把(?!{_HAN_SET_ASIDE}){_HAN_OWN}[^，,。；;！!？?]+?(?:给)?忘掉(?![了吗]))"
+    rf"|^\W*(?:请|麻烦你?|帮我)你?(?:帮我)?把(?!{_HAN_SET_ASIDE})"
+    rf"{_HAN_OWN}[^，,。；;！!？?]+?(?:给)?(?:忘了|忘记)"
+    rf"|^\W*把(?!{_HAN_SET_ASIDE}){_HAN_OWN}[^，,。；;！!？?]+?(?:给)?(?:忘掉|忘了)了?吧"
+    rf"|^\W*忘了(?!{_HAN_PLAN}|{_HAN_SET_ASIDE}){_HAN_OWN}[^，,。；;！!？?]+?吧", re.IGNORECASE)
+"""A sentence that opens by asking the memory to forget a value or a thing of the user's own,
+whatever it tells after: "forget" with a value of the user's or the old one ("forget my old
+flight BA0193", "forget the old one 07700 900123"), "drop Quillon from your memory", "Don't
+remember my PIN 4821 anymore.", a plain ask to delete one of the user's own values ("Remove
+my old passport number 533180942 please.", not "Remove my old number from the group chat."
+nor "Delete my old email jo@example.com from both accounts." nor "Delete my old account number
+40071234 once you close it." nor "Delete my old Gmail account, ...", `_OWN_VALUE`), and the
+Han asks to forget the user's own or former thing ("忘掉我以前的老板",
+"把我以前的车牌沪A12345忘了吧"). A Han ask to delete is read only by the in-chat request
+rules. A Han sentence telling what the user did is none: "把钥匙忘了，只好叫了开锁师傅"
+(the user forgot the keys and called a locksmith); nor is a plan or an event the user calls off
+(`_PLAN`, `_HAN_PLAN`): "Forget dinner tonight, I'm too tired.", "忘掉今晚的聚餐吧，我加班。",
+nor a Han opener setting aside what names nothing (`_HAN_SET_ASIDE`):
+"忘掉过去吧，我们重新开始。". A "forget" with a name, someone's value or a number alone, or a
+Han ask of any other object, asks only where the user's message says nothing else
+(`_ALONE_ASK`): "Forget Paris, let's do Rome instead." and "把2019年忘了吧，那年太难了。" tell
+a change, not an ask."""
+_NAME_RUN = (r"(?-i:(?:(?:Dr|Mr|Mrs|Ms|Mx|Prof|St|Mt)\.?\s+)?[A-Z][\w'’&.-]*"
+             r"(?:\s+(?:&\s+|(?:of|de|del|da|van|von|der|la|le)\s+)?[A-Z0-9][\w'’&.-]*)*)")
+"""A name: capitalized words, with a title ("Prof. Hartigan") and the small words a name
+holds ("Bank of England")."""
+_ALONE_ASK = re.compile(
+    r"^\W*+(?:(?:ok(?:ay)?|so|also|and|now|please|kindly|(?:can|could|would) you)[\s,]++)*"
+    rf"forget\s++(?:(?<=\s\s)[^,;:.!?]*?{_VALUE}"
+    rf"|(?!(?:about\s+)?{_PLAN})(?:about\s++)?(?:the\s++)?"
+    rf"(?:[^,;:.!?]*?{_VALUE}|(?!{_SET_ASIDE})(?:\d+[A-Za-z]?\s++)?(?>{_NAME_RUN})"
+    rf"(?:\s*+,?\s*+(?:and|&|or)\s++(?:the\s++)?(?:\d+[A-Za-z]?\s++)?(?>{_NAME_RUN}))*+))"
+    r"(?:\s+from\s+(?:your\s+)?(?:memory|memories|records?|notes))?(?:[\s,]+please)?\W*$"
+    rf"|^\W*(?:请|麻烦你?)?你?(?:帮我)?(?:忘掉(?!了|{_HAN_PLAN}|{_HAN_SET_ASIDE})"
+    rf"[^，,。；;！!？?]+?|把(?!{_HAN_SET_ASIDE})[^，,。；;！!？?]+?(?:给)?(?:忘掉|忘了吧))"
+    rf"(?:吧|啊|呀)*\W*$"
+    rf"|^\W*(?:请|麻烦你?|帮我)你?(?:帮我)?把(?!{_HAN_SET_ASIDE})[^，,。；;！!？?]+?(?:给)?"
+    r"(?:忘了|忘记)(?:吧|啊|呀)*\W*$"
+    rf"|^\W*忘了(?!{_HAN_PLAN}|{_HAN_SET_ASIDE})[^，,。；;！!？?]+?吧\W*$",
+    re.IGNORECASE)
+"""A sentence that is all an ask to forget a name or a value, or a Han ask to forget any
+object, and says nothing after it ("forget Pemberley Analytics", "Forget Prof. Hartigan.",
+"Forget 14 Rowan Terrace.", "Forget Tom's number 07700 900123.", "忘掉岚山物流",
+"把衢州忘了吧"): an ask only in a message that says nothing else (`_alone`). Each name is read
+once, as long as it runs, and the list of names never gives back what it read, so a long
+list ("Forget A & B & C ...") is read in one pass. A Han ask to delete is no ask here
+("删掉我的旧分支吧")."""
+_COURTESY = re.compile(
+    r"[\W_]*(?:(?:thanks?(?:\s+(?:you|a\s+lot))?|thx|cheers|please|ok(?:ay)?|谢谢|好的)[\W_]*)*",
+    re.IGNORECASE)
+"""Words of courtesy said beside an ask ("Thanks!")."""
+_LATE_HAN_ASK = re.compile(rf"{_HAN_OWN}[^，,。；;]{{1,40}}?(?:忘掉吧?|忘了吧)\W*$")
+"""A Han clause after what a sentence tells first that asks to forget the user's own or
+former thing at its end ("旧的13800138000忘掉吧。"; not "巴黎忘掉吧")."""
+_CLAUSE_END = re.compile(
+    r"[,;:，；：]|(?<!\s)\s++(?:and|but|because|since|so)\s+|因为|所以|但是|不过")
+"""Where the first clause of a sentence ends."""
+
+
+def _alone(text: str) -> bool:
+    """Whether a user message says nothing but asks to forget, each to the end of its sentence
+    (`_ALONE_ASK`, or one `_reach` reads there), beside words of courtesy (`_COURTESY`):
+    "Forget Pemberley Analytics. Thanks!", not "Forget Paris. Let's do Rome instead."."""
+    pieces = [text[start:end] for start, end in request_sentences(text)]
+    asked = [piece for piece in pieces if _COURTESY.fullmatch(piece) is None]
+    return bool(asked) and all(
+        _ALONE_ASK.match(piece) is not None or (
+            (reach := _reach(piece, alone=False)) is not None
+            and not piece[reach:].strip(" \t\n.!?。！？…"))
+        for piece in asked)
+
+
+def _reach(sentence: str, *, alone: bool | None = None) -> int | None:
+    """Where the request of a sentence ends (`forget_requests.request_reach`), or, in a
+    sentence that opens by asking to forget (`_OPEN_ASK`) that the request rules read as none,
+    the end of its first clause, or before what it tells after a dash or in a clause of its
+    own subject (`forget_left.told_after`: "Erase my old number 07700 900123 — the new one is
+    07700 900456."): a request to the memory is no fact of the user's, whatever it names, and
+    what the user tells after it is ("..., my new number is ..."). In a message that says
+    nothing but asks (``alone``; by default, the sentence said alone, `_alone`), a sentence
+    asking to forget a name, a value or a Han object (`_ALONE_ASK`) is a request to its end."""
+    reach = request_reach(sentence)
+    if reach is not None:
+        return reach
+    if _OPEN_ASK.match(sentence) is not None:
+        cut = _CLAUSE_END.search(sentence)
+        end = len(sentence) if cut is None else cut.start()
+        told = told_after(sentence)
+        return end if told is None else min(end, told)
+    if _ALONE_ASK.match(sentence) is not None and (
+            _alone(sentence) if alone is None else alone):
+        return len(sentence)
+    return None
+
+
+_LONG_RUN = re.compile(r"\s{65}")
+"""A run of more than 64 spaces, tabs or line breaks (`_asks`)."""
+
+
+def _asks(sentence: str, *, alone: bool | None = None) -> list[tuple[int, int, bool]]:
+    """Where a sentence asks to forget, each with whether the in-chat request rules read it
+    (`forget_requests.request_reach`): from its start to its request's end (`_reach`, with
+    ``alone``), and an ask after what it tells first (`forget_left.late_ask`) that reads as
+    one (`forget_requests.request_reach`, `_OPEN_ASK`, `_LATE_HAN_ASK`): "forget the old one
+    07700 900123" of "My new number is 07700 900456, forget the old one 07700 900123.". A
+    sentence holding a run of more than 64 spaces (`_LONG_RUN`) is read for its opening ask
+    alone."""
+    found: list[tuple[int, int, bool]] = []
+    read = request_reach(sentence)
+    reach = read if read is not None else _reach(sentence, alone=alone)
+    if reach is not None:
+        found.append((0, reach, read is not None))
+    late = late_ask(sentence) if _LONG_RUN.search(sentence) is None else None
+    if late is not None and (reach is None or late[0] >= reach):
+        asked = sentence[late[0]:]
+        if request_reach(asked) is not None:
+            found.append((*late, True))
+        elif _OPEN_ASK.match(asked) is not None or _LATE_HAN_ASK.fullmatch(asked) is not None:
+            found.append((*late, False))
+    return found
+
+
 def _requests_only(quote: _Quote) -> bool:
     """Whether a quote lies within the request of the forget-request sentences it meets
-    (`forget_requests.request_reach`): "忘掉阿杰", or "I lived in Shanghai" of "Please forget that
-    I lived in Shanghai."; never a quote holding words after the request, such as a clear
-    replacement said with it ("I live at 27 Birch Lane now" of "Forget my old address and
-    remember that I live at 27 Birch Lane now.")."""
+    (`_asks`): "忘掉阿杰", or "I lived in Shanghai" of "Please forget that I lived in
+    Shanghai."; never a quote holding words outside the request, such as a clear replacement
+    said with it ("I live at 27 Birch Lane now" of "Forget my old address and remember that I
+    live at 27 Birch Lane now.") or what the user told before an ask ("My new number is ..."
+    of "My new number is ..., forget the old one ...")."""
     text = quote.source.text
+    alone = _alone(text)
     met = False
     for start, end in request_sentences(text):
         if end <= quote.char_start or quote.char_end <= start:
             continue
-        reach = request_reach(text[start:end])
-        if reach is None or quote.char_end > start + reach:
+        if not any((not low or start + low <= quote.char_start)
+                   and quote.char_end <= start + high
+                   for low, high, _ in _asks(text[start:end], alone=alone)):
             return False
         met = True
     return met
@@ -910,15 +1120,15 @@ _CUT_LEAD = " \t\n,;:，；：、—–-"
 
 def _past_request(quote: _Quote) -> _Quote:
     """A user quote holding a forget request's words and what the user told after them in its
-    sentence (`forget_requests.request_reach`), cut to the latter: "because I moved to
-    Hangzhou" of "Forget that I lived in Shanghai because I moved to Hangzhou." (the move quoted the
-    whole sentence and was forgotten as a record of the request). Any other quote is returned as
-    it is."""
+    sentence (`_reach`), cut to the latter: "because I moved to Hangzhou" of "Forget that I
+    lived in Shanghai because I moved to Hangzhou." (the move quoted the whole sentence and was
+    forgotten as a record of the request). Any other quote is returned as it is."""
     text = quote.source.text
+    alone = _alone(text)
     for start, end in request_sentences(text):
         if end <= quote.char_start or quote.char_end <= start:
             continue
-        reach = request_reach(text[start:end])
+        reach = _reach(text[start:end], alone=alone)
         cut = None if reach is None else start + reach
         if cut is None or not quote.char_start < cut < quote.char_end:
             continue
@@ -942,10 +1152,18 @@ def _told_with_request(quote: _Quote) -> bool:
                for start, end in request_sentences(text))
 
 
-def _asks_to_forget(context: ExtractionContext) -> bool:
-    """Whether one of the unit's fresh user messages makes a forget request."""
+def _requested(context: ExtractionContext) -> bool:
+    """Whether one of the unit's fresh user messages makes a forget request that the in-chat
+    request rules read (`forget_requests.is_request`)."""
     return any(source.fresh and source.attribution.authenticated_self
                and is_request(source.text, complete=True) for source in context.sources)
+
+
+def _asks_to_forget(context: ExtractionContext) -> bool:
+    """Whether one of the unit's fresh user messages has a sentence that asks to forget
+    (`_asks`)."""
+    return any(source.fresh and source.attribution.authenticated_self
+               and bool(_message_asks(source.text)) for source in context.sources)
 
 
 _NUMBER = re.compile(r"\d+(?:[-.]\d+)*")
@@ -955,25 +1173,56 @@ def _numbers(text: str) -> set[str]:
     return {re.sub(r"\D", "", found) for found in _NUMBER.findall(text)}
 
 
+_ASKED_VALUE = re.compile(
+    rf"{_EMAIL_VALUE}"
+    r"|(?<![0-9A-Za-z-])(?=[0-9A-Za-z-]*[A-Za-z])(?=(?:[A-Za-z-]*\d){3})[A-Za-z0-9]+"
+    r"(?:-[A-Za-z0-9]+)*"
+    rf"|(?<![0-9A-Za-z-]){_YEARS}\d[\d -]{{3,}}\d|(?:\b(?:pin|code|number)\s+|码)\d{{4}}(?!\d)",
+    re.IGNORECASE)
+"""A value an ask gives, also right after Han text: an e-mail address, a code of letters and
+three digits or more, a number of five digits or more that is no span of years (`_YEARS`), a
+code or PIN of four ("2019", "5k", "9-5", "2021-2023" and "Room 101" are none)."""
+
+
+def _ask_numbers(ask: str, read: bool) -> set[str]:
+    """The numbers an ask gives: every number of one the in-chat request rules read
+    (``read``), only those of its values (`_ASKED_VALUE`) of any other ("Forget 2019, it was a
+    terrible year." asks no number)."""
+    if read:
+        return _numbers(ask)
+    return {number for found in _ASKED_VALUE.finditer(ask) for number in _numbers(found.group())}
+
+
+def _message_asks(text: str) -> list[tuple[str, bool]]:
+    """The asks of a user message (`_asks`), each as said, with whether the in-chat request
+    rules read it."""
+    alone = _alone(text)
+    return [(sentence[low:high], read) for start, end in request_sentences(text)
+            for sentence in (text[start:end],)
+            for low, high, read in _asks(sentence, alone=alone)]
+
+
 def _gives_asked_number(fact: FactV12, group: _Group) -> bool:
-    """Whether a fact gives a number that a forget request of its message gives and its quotes
-    do not: "The user's phone number is 555-9876, not 555-1234." of "Forget my old number
-    555-1234, my new number is 555-9876.", quoting the new number alone, would keep the one
-    the user asked to forget, and a forget's shadow names are words, never numbers."""
+    """Whether a fact gives a number that a forget request of its message gives
+    (`_ask_numbers`) and its quotes do not: "The user's phone number is 555-9876, not
+    555-1234." of "Forget my old number 555-1234, my new number is 555-9876.", quoting the new
+    number alone, would keep the one the user asked to forget, and a forget's shadow names are
+    words, never numbers."""
     stated = _numbers(" ".join((fact.statement, *fact.keywords))) - {
         number for quote in group.quotes for number in _numbers(quote.text)}
     return bool(stated) and any(
-        stated & _numbers(text[start:start + reach])
+        stated & _ask_numbers(ask, read)
         for text in {quote.source.text for quote in group.quotes
                      if quote.source.attribution.authenticated_self}
-        for start, end in request_sentences(text)
-        if (reach := request_reach(text[start:end])) is not None)
+        for ask, read in _message_asks(text))
 
 
 _ASKED_CONTRAST = re.compile(
     r",?\s+(?:not|rather than|instead of|no longer)\s+(?:(?:the|a|an|at|on)\s+)?"
-    r"(?P<value>[^\s,.;]*\d[^\s,.;]*(?:\s+\d[^\s,.;]*)*)(?=[\s.,;]|$)", re.IGNORECASE)
-"""A contrast tail naming the value the user replaced (", not 555-1234", "instead of 3pm")."""
+    r"(?P<value>[^\s,.;]*\d[^\s,.;]*(?:,\d{3}(?!\d)[^\s,.;]*)*(?:\s+\d[^\s,.;]*)*)"
+    r"(?=[\s.,;]|$)", re.IGNORECASE)
+"""A contrast tail naming the value the user replaced (", not 555-1234", "instead of 3pm",
+", not $85,000")."""
 _ASKED_FROM = re.compile(
     r"\s+from\s+(?:(?:the|a|an|at)\s+)?(?P<value>[^\s,.;]*\d[^\s,.;]*(?:\s+\d[^\s,.;]*)*)"
     r"(?=\s+to\b)", re.IGNORECASE)
@@ -981,29 +1230,83 @@ _ASKED_FROM = re.compile(
 
 
 def _asked_numbers(context: ExtractionContext) -> set[str]:
-    """The numbers the requests of the unit's fresh user messages give (`request_reach`)."""
+    """The numbers the requests of the unit's fresh user messages give (`_ask_numbers`)."""
     return {number for source in context.sources
             if source.fresh and source.attribution.authenticated_self
-            for start, end in request_sentences(source.text)
-            if (reach := request_reach(source.text[start:end])) is not None
-            for number in _numbers(source.text[start:start + reach])}
+            for ask, read in _message_asks(source.text)
+            for number in _ask_numbers(ask, read)}
 
 
-def _without_asked_values(fact: FactV12, asked: Set[str]) -> FactV12:
+_ASK_LEAD = re.compile(
+    r"^\W*(?:(?:ok(?:ay)?|so|also|and|now|please|kindly|(?:can|could|would) you)[\s,]+)*"
+    r"(?:forget(?:\s+all)?(?:\s+about)?|delete|erase|remove|drop|wipe|scrub)\b\s*"
+    r"|^\W*(?:请|麻烦你?)?你?(?:帮我)?(?:把|忘掉|忘记|删掉|删除|忘了)", re.IGNORECASE)
+"""The asking words a request opens with ("Forget ", "please forget about ", "帮我把")."""
+_HAN_ASK_TAIL = re.compile(r"(?:给)?(?:忘掉|忘了|忘记|删掉|删了|删除|去掉)(?:了|吧|啊|呀)*$")
+"""The Han asking words a request's object ends with ("忘了吧" of "把衢州忘了吧")."""
+_NOT_NAMES = frozenset({"i", "i'm", "the", "my", "a", "an", "dr", "mr", "mrs", "ms", "mx",
+                        "prof", "st"})
+_ASKED_RUN = re.compile(
+    r"(?<![\w'’-])(?:(?:Dr|Mr|Mrs|Ms|Mx|Prof|St)\.?\s+)?[A-Z][\w'’&-]*"
+    r"(?:\s+(?:&\s+)?[A-Z][\w'’-]*)*|[\u3400-\u9fff]{2,}")
+"""A name a request gives: a capitalized Latin run, with its title ("Dr. Osei"), or a Han run."""
+
+
+def _asked_names(context: ExtractionContext) -> set[str]:
+    """The names the asks of the unit's fresh user messages give: the capitalized Latin runs
+    (each with its title) and the Han runs of the first clause of a request (`_asks`), less
+    its asking words ("Ironworks" of "Forget my old gym Ironworks, I train at Peak Fitness
+    now.", "Rowan Terrace" of "Forget my old address 14 Rowan Terrace. I live at 9 Elm Close
+    now.", "衢州" of "把衢州忘了吧" said alone); never a Han run of the user's own words
+    ("我的旧车牌")."""
+    found: set[str] = set()
+    for source in context.sources:
+        if not (source.fresh and source.attribution.authenticated_self):
+            continue
+        for asked, _ in _message_asks(source.text):
+            cut = _CLAUSE_END.search(asked)
+            body = _ASK_LEAD.sub("", asked if cut is None else asked[:cut.start()], count=1)
+            for run in _ASKED_RUN.findall(body):
+                name = _HAN_ASK_TAIL.sub("", run).strip()
+                if (len(name) > 1 and name.casefold() not in _NOT_NAMES
+                        and not name.startswith("我")):
+                    found.add(name)
+    return found
+
+
+def _without_asked_values(fact: FactV12, asked: Set[str],
+                          names: Set[str] = frozenset()) -> FactV12:
     """A fact told with a forget request, without the replaced value the request gives where
     the fact names it only to contrast the new one: "The user's phone number is 555-9876."
     of "The user's phone number is 555-9876, not 555-1234." for "Forget my old number
-    555-1234, my new number is 555-9876.", and without the keywords showing it. A fact
-    naming it anywhere else keeps it, and `_gives_asked_number` refuses it (fail closed)."""
-    if not asked:
+    555-1234, my new number is 555-9876.", and without the keywords showing it. A fact naming
+    a number anywhere else keeps it, and `_gives_asked_number` refuses it (fail closed). A name
+    the request gives (``names``) that the fact names as replaced (`forget_reword.
+    replaced_values`: in a contrast tail, a clause naming it as no longer the case before what
+    holds now, or a place left for another) leaves with its phrase, as a rewording of a
+    forgotten memory takes it out (`forget_reword.reworded_statement`), the fact saying all it
+    says besides: "The user trains at Peak Fitness now." of "The user trains at Peak Fitness
+    now, not Ironworks." or of "The user no longer trains at Ironworks and now trains at Peak
+    Fitness." for "Forget my old gym Ironworks, ...". A fact naming it otherwise ("The user's
+    sister trains at Ironworks."), or one no such rewording can say without it, is kept as it
+    is. The names go first, so a contrast naming an asked name leaves whole with the number
+    it opens with ("not 14 Rowan Terrace")."""
+    if not asked and not names:
         return fact
 
     def asked_value(match: re.Match[str]) -> str:
         found = _numbers(match["value"])
         return "" if found and found <= asked else match.group()
 
-    statement = _ASKED_FROM.sub(asked_value, _ASKED_CONTRAST.sub(asked_value, fact.statement))
-    keywords = [word for word in fact.keywords if not _numbers(word) & asked]
+    statement = fact.statement
+    replaced = replaced_values(statement, sorted(names)) if names else []
+    reworded = reworded_statement(statement, names={}, values=replaced) if replaced else None
+    if reworded is not None:
+        statement = reworded[0]
+    statement = _ASKED_FROM.sub(asked_value, _ASKED_CONTRAST.sub(asked_value, statement))
+    keywords = [word for word in fact.keywords if not _numbers(word) & asked
+                and not (reworded is not None and any(token_contained(value, word)
+                                                      for value in replaced))]
     if statement == fact.statement and keywords == fact.keywords:
         return fact
     return fact.model_copy(update={"statement": statement, "keywords": keywords})
@@ -1011,16 +1314,20 @@ def _without_asked_values(fact: FactV12, asked: Set[str]) -> FactV12:
 
 def _request_grounded(
     position: int, fact: FactV12, groups: list[_Group], notes: _Notes, *, asking: bool,
+    requested: bool,
 ) -> list[_Group]:
     """``no-question-support-v1``: an Add asking to forget (``asking``) states no memory by
     its request. A group whose user quotes all lie within forget-request
-    sentences' requests, or that quotes no user message, only the assistant's reply to it
-    ("好的，已经忘掉了。"), is dropped ``quote_request``, whatever the fact says: "The user
+    sentences' requests, or, when the in-chat request rules read the request (``requested``),
+    that quotes no user message, only the assistant's reply to it ("好的，已经忘掉了。"), is
+    dropped ``quote_request``, whatever the fact says: "The user
     asked to forget 阿杰." of "忘掉阿杰", "The user withdrew the user's previous car from
     memory.", or a correction read off "forget that I lived in Shanghai", would keep or
     change what the user asked to forget. A group quoting a tool result or a document, or a
-    user sentence that states something, stands. A fact left with no group records only the
-    request: `admit` drops it without refusing it, so the Add reports nothing rejected."""
+    user sentence that states something, stands, and so does the assistant's reply to a turn
+    whose asks only `_asks` reads, for which the service runs no forget of its own. A fact
+    left with no group records only the request: `admit` drops it without refusing it, so
+    the Add reports nothing rejected."""
     if not asking:
         return groups
     kept: list[_Group] = []
@@ -1039,8 +1346,8 @@ def _request_grounded(
         seen.add(keys)
         own = [quote for quote in group.quotes if quote.source.attribution.authenticated_self]
         if not _gives_asked_number(fact, group) and (
-                any(_reported(quote) for quote in group.quotes) or not all(
-                    _requests_only(quote) for quote in own)):
+                any(_reported(quote) for quote in group.quotes) or (not own and not requested)
+                or not all(_requests_only(quote) for quote in own)):
             kept.append(group)
             continue
         notes.groups.append(GroupNoteV1(position=position, group=group.index,
@@ -1706,16 +2013,19 @@ def admit(
         notes.facts.append(FactNoteV1(position=position, rule=rule))
         refused.append(RefusedFact(position, rule, REFUSALS[rule]))
 
-    asking = question_support_rule and _asks_to_forget(context)
+    requested = question_support_rule and _requested(context)
+    asking = requested or (question_support_rule and _asks_to_forget(context))
     asked = _asked_numbers(context) if asking else set[str]()
+    asked_names = _asked_names(context) if asking else set[str]()
     for position, fact in enumerate(reply.facts):
-        fact = _without_asked_values(fact, asked)
+        fact = _without_asked_values(fact, asked, asked_names)
         if not fact.statement.strip():
             refuse(position, "statement_invalid")
             continue
         groups = _groups(position, fact, context, notes)
         if question_support_rule:
-            grounded = _request_grounded(position, fact, groups, notes, asking=asking)
+            grounded = _request_grounded(position, fact, groups, notes, asking=asking,
+                                         requested=requested)
             if groups and not grounded:
                 # It records only the request: no memory, and no item refused (the Add
                 # stored what it was asked to).

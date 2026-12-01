@@ -227,7 +227,7 @@ export function apply(ctx, config) {
   const hostReady = loadHost();
   let host = null;
   hostReady.then((h) => { host = h; }, () => {});
-  const memory = new HookMemory({ settings, log, host: HOST, label: LABEL });
+  const memory = new HookMemory({ settings, log, host: HOST, label: LABEL, listFolder: true });
   // session key -> {chain, used, reply}
   const live = new Map();
   let idleTimer = null;

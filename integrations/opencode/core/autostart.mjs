@@ -37,7 +37,7 @@ import { lockOwned, readJson, tryLock, writeFileAtomic } from './lock.mjs';
 import { DIRECT_START_FILE, alive, bootTime, homeDir, hostName, powershellEnv, powershellPath, spawnDetached } from './proc.mjs';
 
 /** The service release these plugins start; check_package.mjs keeps it equal to package.json. */
-export const SERVICE_RELEASE = '0.3.3';
+export const SERVICE_RELEASE = '0.3.4';
 /** Where `quotemem serve` listens unless told otherwise (the service's DEFAULT_PORT). */
 export const DEFAULT_PORT = 8765;
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -358,36 +358,51 @@ function endpointOf(url) {
 // Windows: stop the process with a pid and the processes it started, in
 // one PowerShell step that reads them all first and stops only what it
 // read: the process must be the service (its command line as
-// isServiceCommand reads it), and a process counts as one it started only
-// when its parent pid is that one's and it started later (a process whose
-// parent ended long ago keeps that pid as its parent's, and another program
-// may have it now). Windows soon gives a stopped process's pid to another
-// program; one read just before it is stopped is the one stopped.
+// isServiceCommand reads it) and, given `since` (QUOTEMEM_STOP_SINCE), have
+// started by then (a later process that got its pid is not it); a process
+// counts as one it started only when its parent pid is that one's and it
+// started later (a process whose parent ended long ago keeps that pid as
+// its parent's, and another program may have it now). Windows soon gives a
+// stopped process's pid to another program; one read just before it is
+// stopped is the one stopped. A process one of them started after the read
+// is found by reading again once they are stopped: its parent is one of
+// them, and it started before they were stopped (a later process that got
+// a stopped one's pid starts its own processes after that).
 // Prints `stopped`, `gone` (no process has the pid) or `other` (another
 // program has it); exit 3 when WMI did not answer (nothing was stopped).
 const STOP_TREE_SCRIPT = [
   '$id = [int]$env:QUOTEMEM_STOP_PID',
+  '$since = $null',
+  'if ($env:QUOTEMEM_STOP_SINCE) { $since = Get-Date -Date $env:QUOTEMEM_STOP_SINCE }',
   'try { $all = @(Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 6 -ErrorAction Stop) } catch { exit 3 }',
   '$p = @($all | Where-Object { $_.ProcessId -eq $id }) | Select-Object -First 1',
   "if (-not $p) { 'gone'; exit 0 }",
   '$l = [string]$p.CommandLine',
   "if (-not ($l -match 'quotemem' -and $l -cmatch '\\bserve\\b')) { 'other'; exit 0 }",
+  "if ($since -and $p.CreationDate -gt $since) { 'other'; exit 0 }",
   '$tree = @($p)',
   '$i = 0',
   'while ($i -lt $tree.Count -and $i -lt 256) { $q = $tree[$i]; $tree += @($all | Where-Object { $_.ParentProcessId -eq $q.ProcessId -and $_.ProcessId -ne $q.ProcessId -and $_.CreationDate -ge $q.CreationDate }); $i = $i + 1 }',
-  'foreach ($q in $tree) { $null = Invoke-CimMethod -InputObject $q -MethodName Terminate -OperationTimeoutSec 6 -ErrorAction SilentlyContinue }',
+  'Stop-Process -Id @($tree | ForEach-Object { $_.ProcessId }) -Force -ErrorAction SilentlyContinue',
+  '$done = Get-Date',
+  '$round = 0',
+  'while ($round -lt 3 -and $tree.Count -lt 256) { $round = $round + 1; try { $all = @(Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 6 -ErrorAction Stop) } catch { break }; $ids = @($tree | ForEach-Object { $_.ProcessId }); $new = @($all | Where-Object { $c = $_; ($ids -notcontains $c.ProcessId) -and $c.CreationDate -le $done -and @($tree | Where-Object { $_.ProcessId -eq $c.ParentProcessId -and $c.CreationDate -ge $_.CreationDate }).Count -gt 0 }); if ($new.Count -eq 0) { break }; Stop-Process -Id @($new | ForEach-Object { $_.ProcessId }) -Force -ErrorAction SilentlyContinue; $tree += $new; $done = Get-Date }',
   "'stopped'",
 ].join('; ');
 
 /**
- * Windows: stop the service process `pid` and its tree (STOP_TREE_SCRIPT).
+ * Windows: stop the service process `pid` and its tree (STOP_TREE_SCRIPT),
+ * only while it is the one started by `since` (ms since the epoch: when it
+ * was recorded; null: any start).
  * @returns {'stopped'|'gone'|'other'|null} null when it could not be read.
  */
-export function stopServiceTree(pid) {
+export function stopServiceTree(pid, since = null) {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   try {
+    // A second of slack: the record is written just after the start.
+    const by = Number.isFinite(since) ? { QUOTEMEM_STOP_SINCE: new Date(since + 1000).toISOString() } : {};
     const out = execFileSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', STOP_TREE_SCRIPT], {
-      env: { ...powershellEnv(), QUOTEMEM_STOP_PID: String(pid) }, encoding: 'utf8', timeout: 15_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...powershellEnv(), QUOTEMEM_STOP_PID: String(pid), ...by }, encoding: 'utf8', timeout: 25_000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
     });
     const word = out.trim().split(/\r?\n/).at(-1);
     return ['stopped', 'gone', 'other'].includes(word) ? word : null;
@@ -405,7 +420,7 @@ export function stopServiceTree(pid) {
  */
 function abort(pid) {
   if (process.platform === 'win32') {
-    stopServiceTree(pid);
+    stopServiceTree(pid, Date.now());
     return;
   }
   const line = commandLineOf(pid);
@@ -632,18 +647,22 @@ export async function stopService(env = process.env, { waitMs = 15_000 } = {}) {
   }
   if (pid === null) return { stopped: false, message: 'the memory service was started, but its pid is not known; stop the process that runs `quotemem serve` yourself' };
   if (state.ours === null) return { stopped: false, message: `could not read the command line of pid ${pid}; stop it yourself if it is the memory service` };
-  if (!(await stopProcess(pid, waitMs))) return { stopped: false, message: `the memory service (pid ${pid}) did not stop` };
+  const stopped = await stopProcess(pid, waitMs, state.record.startedAt);
+  if (!stopped) return { stopped: false, message: `the memory service (pid ${pid}) did not stop` };
   removeLock(paths.lock, state.record.nonce);
+  if (stopped === 'other') return { stopped: false, message: `the recorded memory service (pid ${pid}) is not running (another process has its pid now)` };
   return { stopped: true, message: `stopped the memory service (pid ${pid})` };
 }
 
 // Stop a started service process: its whole process group on POSIX (uvx and
 // the service under it), SIGTERM and then SIGKILL after `waitMs`; its tree on
-// Windows, only while the pid is still the service's (stopServiceTree reads
-// it again in the step that stops it). Whether it is gone.
-async function stopProcess(pid, waitMs) {
+// Windows, only while the pid is still the service's and, when `since` is
+// known, started by then (stopServiceTree reads it again in the step that
+// stops it). Whether it is gone; `other` (Windows) when another process
+// has the pid now (one started later), which is left running.
+async function stopProcess(pid, waitMs, since = null) {
   if (process.platform === 'win32') {
-    stopServiceTree(pid);
+    if (stopServiceTree(pid, Number.isFinite(since) ? since : null) === 'other') return 'other';
   } else {
     const signal = (name) => {
       try { process.kill(-pid, name); } catch { try { process.kill(pid, name); } catch { /* gone */ } }
@@ -733,7 +752,7 @@ async function replaceRecorded(lock, nonce, pid, url) {
   if (!record || record.nonce !== nonce || record.pid !== pid) return;
   const line = commandLineOf(pid);
   if (line === null || !isServiceCommand(line)) return;
-  if (!(await stopProcess(pid, 15_000))) return;
+  if (!(await stopProcess(pid, 15_000, record.startedAt))) return;
   removeLock(lock, nonce);
   const env = process.env;
   const local = localService(env, url);

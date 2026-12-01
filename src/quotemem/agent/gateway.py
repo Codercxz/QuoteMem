@@ -73,7 +73,7 @@ memories it created that a read still shows, and what each in-chat forget reques
 Add did (``forgets``): an in-chat forget is never silent. The bench
 fields are returned unchanged.
 
-It also adapts three responses of the bench application for agent clients (the
+It also adapts these responses of the bench application for agent clients (the
 bench profile itself is unchanged):
 
 - Search hit content comes back as the original text. The bench renderer escapes
@@ -81,6 +81,11 @@ bench profile itself is unchanged):
   quoted ``>`` reached the plugin as ``&gt;``; the gateway reverses exactly that
   escaping and keeps only a ``<`` that would open or close a ``memory`` tag
   escaped, so stored text cannot end the untrusted block early.
+- A successful Search answer also carries ``x-quotemem-forgets``: ``none`` when its user
+  has no forget on record, ``some`` when they have one, of any age and from any route
+  (``AgentStore.forgets_on_record``). It is left out when the store cannot say. The
+  plugins give the user's recent messages that the service cannot search yet only on
+  ``none``.
 - ``/memory/history`` and ``/memory/provenance`` for an id that names no memory of the user
   (an Evidence hit's id, a forgotten memory, an unknown id) answer 404
   ``memory_not_found`` with a message saying so, instead of a bare 403
@@ -134,6 +139,8 @@ MAX_ADMIN_BODY = 65_536
 _REPAIR_ACTIONS = frozenset({"inspect", "resume", "skip"})
 MAX_ADAPTED_RESPONSE = 16 * 1_048_576
 """Responses above this are passed through unadapted."""
+FORGETS_HEADER = b"x-quotemem-forgets"
+"""The Search answer's header that says whether its user has a forget on record."""
 PUBLIC_ROUTES: Mapping[str, str] = {
     "/memory/add": "/add",
     "/memory/search": "/search",
@@ -1055,7 +1062,9 @@ class AgentGateway:
         """Run the inner application, then adapt and count its complete response.
 
         A successful ``/add`` (200) whose request was read whole also gets its ``agent``
-        report (`add_report`); its response is held until the report is ready.
+        report (`add_report`); its response is held until the report is ready. A
+        successful ``/search`` whose request was read whole also gets the
+        ``x-quotemem-forgets`` header (`_with_forgets`).
         """
         inner = self.inner
         assert inner is not None
@@ -1090,6 +1099,8 @@ class AgentGateway:
                     )
                     if path == "/add" and status == 200 and request is not None:
                         headers, body = await self._reported(scope, request, headers, body)
+                    if path == "/search" and status == 200 and request is not None:
+                        headers = await self._with_forgets(request, headers)
                     await send({**start, "status": status, "headers": headers})
                     await send({"type": "http.response.body", "body": body,
                                 "more_body": False})
@@ -1132,6 +1143,32 @@ class AgentGateway:
         except Exception as error:  # noqa: BLE001 - the report is best effort; the Add succeeded
             write_line({"event": "add_forgets_unread", "error": type(error).__name__})
             return []
+
+    async def _with_forgets(
+        self, request: bytes, headers: list[tuple[bytes, bytes]],
+    ) -> list[tuple[bytes, bytes]]:
+        """One successful Search answer's headers with ``x-quotemem-forgets``: ``none`` when
+        the request's user has no forget on record, ``some`` when they have one
+        (`AgentStore.forgets_on_record`), read once the answer is complete. Without a store
+        that can say, the headers are returned as they were."""
+        store = self.store
+        if store is None or not store.open:
+            return headers
+        try:
+            fields = _object(json.loads(request))
+        except ValueError:
+            return headers
+        user = None if fields is None else fields.get("user_id")
+        if not isinstance(user, str) or not user:
+            return headers
+        try:
+            recorded = await asyncio.to_thread(store.forgets_on_record, user)
+        except Exception as error:  # noqa: BLE001 - the answer is sent without the header
+            write_line({"event": "search_forgets_unread", "error": type(error).__name__})
+            return headers
+        if recorded is None:
+            return headers
+        return [*headers, (FORGETS_HEADER, b"some" if recorded else b"none")]
 
     async def _items(self, scope: Scope, request: bytes) -> list[dict[str, object]] | None:
         """Read one completed Add's items from ``/memory/add-items``; None on failure.

@@ -144,7 +144,7 @@ _REMOVABLE: Final = frozenset({"from", "at", "in", "near", "with", "for", "and",
 """The words a value's phrase takes with it ("from Shanghai", "left Northwind and", "named
 Clover")."""
 _CONTRASTING: Final = frozenset({"not", "rather", "than", "instead", "of", "no", "longer",
-                                 "anymore", "any", "more"})
+                                 "anymore", "any", "more", "but"})
 """The words a contrast tail takes with the value it names (`_CONTRAST`): only then."""
 _KINDS: Final = (
     ("幼儿园", "kindergarten"), ("小学", "primary school"), ("初中", "middle school"),
@@ -249,12 +249,21 @@ def asked_values(statement: str, request: str) -> list[str]:
     return found
 
 
+_SHORT_TITLES: Final = frozenset(
+    "mr mrs ms mx dr prof sr jr st mt rev hon fr gen col capt lt sgt gov sen rep".split())
+"""Titles written short before a period and a name ("Prof" of "Prof. Ingersoll"): no value of
+their own, so forgetting one person's name never cuts another's title ("Prof. Marchetti")."""
+
+
 def _runs(statement: str) -> list[str]:
     """The capitalized Latin runs of a statement, the sentence case of a leading article
-    left out, and its runs of two or more Han characters."""
+    left out, and its runs of two or more Han characters. A short title before its period
+    ("Dr" of "Dr. Okafor", `_SHORT_TITLES`) is no run."""
     runs: list[str] = []
     for match in _LATIN_RUN.finditer(statement):
         run = match.group()
+        if run.casefold() in _SHORT_TITLES and statement[match.end():match.end() + 1] == ".":
+            continue
         if match.start() == 0 and run.split()[0].casefold() in _STARTS:
             run = run.partition(" ")[2]
         if len(run) > 1 and run.casefold() not in _LIGHT:
@@ -295,18 +304,71 @@ def forgotten_values(statement: str, sources: Sequence[str]) -> list[str]:
     """The values a statement shares with what is forgotten (``sources``: the user's request,
     the forgotten memories' statements): each run of capitalized Latin words ("Shanghai",
     "Northwind") and of two or more Han characters ("星河体育馆", "上海"), whole, that a
-    source shows (``token_contained``)."""
+    source shows (``token_contained``). A name the statement shows only after a title is one
+    only where a source shows it after no title or the same one (`_titled_alike`: "Lee" of
+    "The user's dentist is Dr. Lee." is none for a forgotten "Prof. Lee")."""
     return list(dict.fromkeys(run for run in _runs(statement)
-                              if any(token_contained(run, source) for source in sources)))
+                              if any(token_contained(run, source) and _titled_alike(
+                                  run, statement, source) for source in sources)))
+
+
+_TITLE_BEFORE: Final = re.compile(
+    r"(?<![\w'’-])(?P<title>(?:Prof|Dr|Mrs?|Ms|Mx|Rev|Sgt|Capt|Lt|Gen|Col|Sr|Fr|Hon|Gov|Sen|Rep)"
+    r"\.?|Professor|Doctor|Mister|Miss|Madam|Sir|Dame|Lady|Lord|Aunt|Auntie|Uncle|Coach|Captain|"
+    r"Judge|Nurse|Officer|Detective|Sergeant|Reverend|Pastor|Rabbi|Father|Sister|Brother|Grandma|"
+    r"Grandpa|Granny|Nana|Cousin|Mayor|Senator|Governor|President)\s+(?:[A-Z][\w'’-]*\s+){0,2}\Z")
+"""A title in title case before a name, at most two given names between ("Dr. " of "Dr. Lee",
+"Prof. Ann " of "Prof. Ann Lee")."""
+_SHORT_FORMS: Final = {"professor": "prof", "doctor": "dr", "mister": "mr", "captain": "capt",
+                       "sergeant": "sgt", "reverend": "rev", "auntie": "aunt"}
+
+
+def title_before(text: str, start: int) -> str | None:
+    """The title a name at ``start`` of a text stands after, in its short form ("prof" of
+    "Professor Lee", "Prof. Lee" and "Prof. Ann Lee"); None for a name after no title."""
+    title = _TITLE_BEFORE.search(text[max(0, start - 64):start])
+    if title is None:
+        return None
+    word = title["title"].rstrip(".").casefold()
+    return _SHORT_FORMS.get(word, word)
+
+
+def _titles_before(run: str, text: str) -> set[str | None]:
+    """The title each showing of a run in a text stands after (`title_before`); None for a
+    showing after no title."""
+    return {title_before(text, match.start())
+            for match in re.finditer(rf"(?<![\w'’-]){re.escape(run)}(?![\w'’-])", text)}
+
+
+def _titled_alike(run: str, statement: str, source: str) -> bool:
+    """Whether a source shows a run of a statement as the same person: the statement shows it
+    after no title somewhere, or the source shows it after no title or a title the statement
+    gives it ("Dr. Lee" and "Lee" are alike, "Dr. Lee" and "Prof. Lee" are not)."""
+    own = _titles_before(run, statement)
+    if not own or None in own:
+        return True
+    theirs = _titles_before(run, source)
+    return not theirs or bool(theirs & (own | {None}))
 
 
 _NOT_TAIL: Final = re.compile(
-    r"(?:,\s+(?:not|no\s+longer)|,?\s+(?:instead\s+of|rather\s+than))\s+(?:(?:the|a|an)\s+)?"
+    r"(?:,\s+(?:not|no\s+longer)|,?\s+(?:instead\s+of|rather\s+than|(?:and|but)\s+not))\s+"
+    r"(?:(?:the|a|an)\s+)?"
     r"(?P<value>[^\s,;，；][^,;，；]{0,63}?)(?:\s+(?:any\s?more|any\s+longer))?"
     r"\s*[.!?。]?\s*(?=[,;，；]|$)", re.IGNORECASE)
 """A tail that names what is not, or no longer, the case, up to the next comma or the end:
 "..., not 14 Oak Street.", "..., not Dr. Okafor.", "..., no longer 4471.", "..., not 3K728
-anymore." (the value without "anymore"), "... rather than Arkwright Media."."""
+anymore." (the value without "anymore"), "... rather than Arkwright Media.", "... BA1170 now
+and not BA2490."."""
+_VOID_TAIL: Final = re.compile(
+    r"(?P<tail>(?:,\s*|;\s*|\s+(?=(?:and|so|but|while)\s))(?:(?:and|so|but|while)\s+)?"
+    r"(?P<value>[^\s,;，；][^,;，；]{0,63}?)\s+(?:is|was|are|were|has\s+been|have\s+been)\s+"
+    r"(?:no\s+longer\s+(?:valid|in\s+use|used|active|current|working)|cancell?ed|expired|"
+    r"deactivated|invalid|void|retired|discontinued|obsolete|revoked))"
+    r"\s*[.!?。]?\s*(?=[,;，；]|$)", re.IGNORECASE)
+"""A last clause saying a value is no longer valid, after a comma, a semicolon or "and", "so",
+"but": ", so 1745 is no longer valid" of "The user's door code is 2960, so 1745 is no longer
+valid.", ", and the old badge 365102 is cancelled" (`_void_values` reads its value)."""
 _CODE: Final = re.compile(
     r"[0-9A-Za-z]*[0-9][0-9A-Za-z]*(?:[ -][0-9A-Za-z]*[0-9][0-9A-Za-z]*)*")
 """A number or a code: runs of Latin letters and digits, each with a digit, joined by single
@@ -551,12 +613,43 @@ def contrasted_values(statement: str, sources: Sequence[str]) -> list[str]:
     Oak Street.": a rewording takes the tail with its value, number and all, and the statement
     keeps what it says of its own ("The user lives at 27 Pine Lane now.")."""
     shared = forgotten_values(statement, sources)
+    return list(dict.fromkeys([
+        *(value for match in _NOT_TAIL.finditer(statement)
+          if (value := match["value"].strip())
+          and (any(token_contained(value, source) or code_forms(value, source, ending=True)
+                   for source in sources)
+               or any(token_contained(run, value) for run in shared))),
+        *_void_values(statement, sources),
+        *(value for match in _FROM_CODE.finditer(statement)
+          if is_code(value := match["value"])
+          and any(code_forms(value, source) for source in sources))]))
+
+
+_FROM_CODE: Final = re.compile(r"\bfrom\s+(?P<value>[0-9A-Za-z][0-9A-Za-z -]*?)\s+to\b",
+                               re.IGNORECASE)
+"""A code a change names as the one it left ("3806" of "The user's storage unit code changed
+from 3806 to 23806."): a rewording takes it with its "from" (`_FROM_TO`)."""
+
+
+def _void_values(statement: str, sources: Sequence[str]) -> list[str]:
+    """The forgotten values a statement's last clause names as no longer valid
+    (`_VOID_TAIL`): each number or code of it that is one of a ``sources`` text's
+    (`code_forms`), and each name of it a source shows ("1745" of "The user's door code is
+    2960, so 1745 is no longer valid." beside a forgotten "The user's door code is 1745.")."""
     return list(dict.fromkeys(
-        value for match in _NOT_TAIL.finditer(statement)
-        if (value := match["value"].strip())
-        and (any(token_contained(value, source) or code_forms(value, source, ending=True)
-                 for source in sources)
-             or any(token_contained(run, value) for run in shared))))
+        found for match in _VOID_TAIL.finditer(statement) for source in sources
+        for found in (*code_forms(source, match["value"]),
+                      *(run for run in _runs(match["value"]) if token_contained(run, source)))))
+
+
+def _without_void(text: str, value: str) -> str:
+    """``text`` without its last clause naming ``value`` as no longer valid (`_VOID_TAIL`), the
+    clause's opening comma or "and" with it: "The user's door code is 2960." of "..., so 1745
+    is no longer valid."."""
+    for match in reversed(list(_VOID_TAIL.finditer(text))):
+        if value_pattern(value).search(match["value"]) or code_spans(value, match["value"]):
+            text = text[:match.start("tail")] + text[match.end("tail"):]
+    return text
 
 
 def replaced_values(statement: str, sources: Sequence[str], *,
@@ -681,10 +774,15 @@ def keeps_predicate(statement: str, reworded: str, tie: str | None = None,
     contrast = _CONTRASTING if any(
         re.search(_CONTRAST.format(value=_escaped(run)), statement, re.IGNORECASE)
         for run in gone) else frozenset[str]()
-    # A clause naming a removed value as no longer the case leaves whole, its verb with it.
+    # A clause naming a removed value as no longer the case leaves whole, its verb with it,
+    # and so does a last clause naming it as no longer valid (`_VOID_TAIL`).
     contrast |= {token for run in gone for match in re.finditer(
         _ENDED_AND.format(value=_escaped(run)), statement, re.IGNORECASE)
         for token in token_seq(match.group())}
+    contrast |= {token for match in _VOID_TAIL.finditer(statement)
+                 if any(value_pattern(run).search(match["value"]) or code_spans(
+                     run, match["value"]) for run in gone)
+                 for token in token_seq(match["tail"])}
     # The one left out of a counted plural stands as "another" ("two colleagues, 小王 and
     # another").
     counted = {"another"} if any(_COUNTED.search(reworded[:match.start()]) for match in
@@ -856,6 +954,18 @@ def _without_name(text: str, name: str, description: str) -> tuple[str, set[str]
         ties.add(phrase)
         if not before.strip():
             phrase = phrase[:1].upper() + phrase[1:]
+        # An appositive that already says who the bearer is takes the name's place alone:
+        # "Anna, the user's sister, lives in Berlin." gives "The user's sister lives in
+        # Berlin.", never "The user's sister, the user's sister, lives ...".
+        apposed = re.match(r",\s*the user['’]s\s+(?P<words>(?:[a-z-]+\s+){0,2}?[a-z-]+)"
+                           r"\s*(?P<end>,\s*|(?=[.;!?]|$))", after, re.IGNORECASE)
+        if apposed is not None and _bearer(apposed["words"], description):
+            own = f"{phrase[:len(phrase) - len(description)]}{apposed['words']}"
+            ties.discard(f"the user's {description}")
+            ties.add(own.lower())
+            text = before + own + (" " if apposed["end"].strip() else "") + after[
+                apposed.end():]
+            continue
         text = before + phrase + after
     return text, ties
 
@@ -1006,13 +1116,13 @@ _SUBJECT_GAP: Final = re.compile(
     r"a|an)\b")
 """A subject followed by no verb but a determiner, a pronoun or a plural tie ("The user his
 parents."): what a rewording that cut the wrong words leaves."""
-_CONTRAST: Final = (r"(?:,?\s+(?:not|rather than|instead of)|,\s+no longer)\s+"
+_CONTRAST: Final = (r"(?:,?\s+(?:(?:and|but)\s+)?(?:not|rather than|instead of)|,\s+no longer)\s+"
                     r"(?:(?:the|a|an)\s+)?{value}(?:\s+(?:any\s?more|any\s+longer))?"
                     r"(?=[\s.,;]|$)")
 """A contrast tail naming the forgotten value as what is not, or no longer, the case ("lives in
 Hangzhou, not Shanghai", "is a blue 卡罗拉, not a 思域", "is 8836 now, no longer 4471", "is
-浙A9M105, not 3K728 anymore"): it leaves whole, and the statement says what it says
-besides."""
+浙A9M105, not 3K728 anymore", "is BA1170 now and not BA2490"): it leaves whole, and the
+statement says what it says besides."""
 
 
 def _without_value(text: str, value: str, *, keep_kind: bool = False,
@@ -1029,6 +1139,9 @@ def _without_value(text: str, value: str, *, keep_kind: bool = False,
     second grade at a primary school"."""
     escaped = _escaped(value)
     text = re.sub(_CONTRAST.format(value=escaped), "", text, flags=re.IGNORECASE)
+    # So does a last clause naming it as no longer valid: "The user's door code is 2960." of
+    # "..., so 1745 is no longer valid.".
+    text = _without_void(text, value)
     # A clause naming it as no longer the case leaves before the one saying what holds now:
     # "The user's son has transferred to Lanwan Kindergarten." of "... no longer attends
     # Qiming Kindergarten and has transferred to Lanwan Kindergarten.".

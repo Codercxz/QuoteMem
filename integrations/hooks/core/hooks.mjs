@@ -48,6 +48,7 @@ import { checkListener, onThisComputer } from './listener.mjs';
 import { adoptLock, readJson, releaseLock, touchLock, tryLock, withLock, writeFileAtomic } from './lock.mjs';
 import { homeDir, settleLaunches } from './proc.mjs';
 import { RecallBreaker, newRecallMemo, recallQuery, recallTurn, rememberIds, searchRecall } from './recall.mjs';
+import { leansOnReplies, listStateFolder, namesSecret, readRecent } from './recent.mjs';
 import { REDACT_MARGIN, redactText } from './redact.mjs';
 import { serviceToken } from './token.mjs';
 import { promptHead, readConversation, turnReply } from './transcript.mjs';
@@ -71,6 +72,10 @@ export const HELD_TURN_MS = 3 * 60_000;
 // this long (and within its recall deadline) for the turns of this user's
 // other sessions it queued.
 export const FIRST_PROMPT_WAIT_MS = 3000;
+// A batch the service saved this long ago is searchable when the service is
+// not completing an earlier batch of the user meanwhile: the first prompt
+// stops waiting for it then.
+export const SAVED_SEARCHABLE_MS = 800;
 // For NEW_SESSION_MS after it starts, a session sends the unsent turns of
 // the other sessions idle for OTHER_IDLE_MS (a chat closed without its end,
 // a switch), not those of a chat still in use. On a host whose closed chats
@@ -161,6 +166,18 @@ export function alignTurns(heads, seen) {
   return out;
 }
 
+// The forget requests of one user message (detectForgetRequests). A message
+// whose words cannot be read asks nothing: its turn is saved as any other, and
+// so are the turns after it.
+function forgetRequestsOf(log, text, previous) {
+  try {
+    return detectForgetRequests(text, { previous });
+  } catch (error) {
+    log.warnOnce(`forget-read:${errKind(error)}`, `a message was read as asking no forget (${errKind(error)})`);
+    return [];
+  }
+}
+
 function newSession(sessionId, user) {
   return { version: 1, sessionId, user, seq: 0, prompts: 0, open: null, lastTurn: null, lastUser: '', capture: newCaptureState(), recall: newRecallMemo() };
 }
@@ -238,11 +255,16 @@ function turnOf(state, turn) {
  * @param {boolean} [options.idleWait] - the background flusher keeps the
  *   idle rule (armIdle, runIdleWaiter): for a host whose plugin keeps no
  *   timer of its own (hook processes, OpenClaw).
+ * @param {boolean} [options.listFolder] - a prompt lists the state folder in
+ *   ~/.quotemem/folders when it is outside ~/.quotemem (recent.mjs
+ *   listStateFolder): the other plugins of this computer then read its
+ *   forgets before they give the user's recent messages.
  */
 export class HookMemory {
-  constructor({ settings, log, host, label, env = process.env, overlap = false, reliableEnd = true, forgetWaitMs = FORGET_WAIT_MS, idleWait = false }) {
+  constructor({ settings, log, host, label, env = process.env, overlap = false, reliableEnd = true, forgetWaitMs = FORGET_WAIT_MS, idleWait = false, listFolder = false }) {
     this.settings = settings;
     this.idleWait = idleWait;
+    this.listFolder = listFolder;
     // The sessions this object wrote with turns the idle sweep would queue
     // (armIdle).
     this.idleSessions = new Set();
@@ -328,6 +350,10 @@ export class HookMemory {
     const open = state.open;
     state.open = null;
     if (!open) return [];
+    // A reply that asks for or names a password, a key, a token or a code:
+    // the chat gives no recent message for a while (recent.mjs), as when the
+    // user names one, since the user's next words may hold the value.
+    if (typeof reply === 'string' && namesSecret(reply)) state.secretAt = Date.now();
     state.lastTurn = open.turn;
     if (this.settings.captureEvery <= 0) return [];
     state.seq += 1;
@@ -510,6 +536,10 @@ export class HookMemory {
   async promptTurn({ session, turn = null, text, time, started = Date.now() }) {
     const none = { context: null, kind: null };
     try {
+      if (this.listFolder) {
+        listStateFolder(this.env, this.settings.stateDir);
+        this.listFolder = false;
+      }
       await this.sweep();
       const sessionId = this.sessionId(session);
       const raw = String(text ?? '');
@@ -554,11 +584,15 @@ export class HookMemory {
           state.seen = [...(Array.isArray(state.seen) ? state.seen : []), state.open.head].slice(-MAX_SEEN);
         }
         if (this.settings.forget === 'auto') {
-          statements = detectForgetRequests(raw, { previous: state.lastUser })
+          statements = forgetRequestsOf(this.log, raw, state.lastUser)
             .map(({ statement, inChat, ownTurn }) => ({ statement, inChat, ownTurn, body: forgetBody(this.settings, sessionId, `${turnKey}:${nonce}`, statement) }))
             .filter((item) => item.body);
         }
         if (stored) state.lastUser = stored.slice(0, LAST_USER_CHARS);
+        // A chat that names a password, a key, a token or a code gives no
+        // recent message to recall for a while (recent.mjs): its next words
+        // may hold the value.
+        if (namesSecret(raw)) state.secretAt = Date.now();
         // A forget applied again after this turn's batch (ownTurn) must not
         // reach the turns after it: the turn is a batch of its own.
         if (statements.some((item) => item.ownTurn)) state.open.alone = true;
@@ -586,10 +620,11 @@ export class HookMemory {
       // reliable session end, also those of this host's chats between turns.
       // The first prompt, when it asks about memory, waits for the batches
       // queued for this session (queuedFor: by itself, or by its start) to
-      // be stored. A chat whose lock its start holds is waited for while it
-      // queues that chat's batch. All of it takes at most
-      // FIRST_PROMPT_WAIT_MS and stays within its own recall deadline. A
-      // prompt that searches nothing waits for nothing.
+      // be stored, or saved by the service long enough to be searchable
+      // with no earlier batch of this user in the queue. A chat whose lock
+      // its start holds is waited for while it queues that chat's batch. All
+      // of it takes at most FIRST_PROMPT_WAIT_MS and stays within its own
+      // recall deadline. A prompt that searches nothing waits for nothing.
       let waited = 0;
       if (fresh && !outcome.duplicate && statements.length === 0) {
         const gated = first && recallQuery(this.settings, raw);
@@ -802,17 +837,42 @@ export class HookMemory {
   async recall(sessionId, raw, skip, timeoutMs = null) {
     const query = recallQuery(this.settings, raw);
     if (!query) return { context: null, kind: null };
+    // The user's own recent messages the service cannot search yet, read
+    // before the search: a batch stored after this reading is found by it.
+    // They go in only when the search's answer says the user has no forget
+    // on record (recent.mjs readRecent). The reading's time is taken from the
+    // search's deadline, which keeps at least 1 s (or all of a shorter
+    // deadline).
+    const began = Date.now();
+    const recent = readRecent({
+      settings: this.settings, env: this.env, session: sessionId, asked: raw,
+    });
+    const limit = timeoutMs ?? this.settings.recallTimeoutMs;
+    const left = Math.max(Math.min(1000, limit), limit - (Date.now() - began));
     const breaker = RecallBreaker.from(readJson(this.breakerFile));
     const before = JSON.stringify(breaker);
     const report = {};
-    const settings = timeoutMs ? { ...this.settings, recallTimeoutMs: timeoutMs } : this.settings;
+    const settings = left !== this.settings.recallTimeoutMs
+      ? { ...this.settings, recallTimeoutMs: left } : this.settings;
     // The copy keeps where a start of the local service logs (not enumerable).
     if (settings !== this.settings) Object.defineProperty(settings, 'autostartLog', { value: this.settings.autostartLog, enumerable: false, configurable: true });
-    const block = await searchRecall(settings, query, { skipIds: skip, breaker, log: this.log, report });
+    const block = await searchRecall(settings, query, {
+      skipIds: skip, breaker, log: this.log, report, recent,
+    });
     if (JSON.stringify(breaker) !== before) {
       try { writeFileAtomic(this.breakerFile, JSON.stringify(breaker)); } catch { /* best effort */ }
     }
     if (report.reached) this.reached();
+    // What a block put in is not put in again for a few turns.
+    const remember = async (put) => {
+      try {
+        await this.update(sessionId, (state) => {
+          rememberIds(state.recall, [...put.ids, ...put.recentKeys]);
+        });
+      } catch {
+        // a lost dedupe entry only allows a repeat later
+      }
+    };
     if (!block) {
       // A question about the user or the past that could not be searched:
       // the model must not take "nothing retrieved" for "nothing stored".
@@ -827,11 +887,7 @@ export class HookMemory {
       // answered it without proving the token.
       return { context: null, kind: null, searched: true, listener: LISTENER_STATES.has(report.autostart) ? report.autostart : null };
     }
-    try {
-      await this.update(sessionId, (state) => { rememberIds(state.recall, block.ids); });
-    } catch {
-      // a lost dedupe entry only allows a repeat later
-    }
+    await remember(block);
     return { context: block.text, kind: 'recall', ids: block.ids };
   }
 
@@ -908,6 +964,8 @@ export class HookMemory {
     try {
       const sessionId = this.sessionId(session);
       await this.update(sessionId, (state) => {
+        // A reply that names a credential, whichever turn it ends (commit).
+        if (typeof text === 'string' && namesSecret(text)) state.secretAt = Date.now();
         // An earlier turn superseded long enough ago is saved first.
         this.enqueue(this.commitDue(state));
         // An earlier turn still running beside the open one: only it is saved.
@@ -1093,7 +1151,7 @@ export class HookMemory {
           // Forgets that follow this turn's own batch (ownTurn).
           const own = [];
           if (this.settings.forget === 'auto') {
-            for (const { statement, inChat, ownTurn } of detectForgetRequests(raw, { previous: state.lastUser })) {
+            for (const { statement, inChat, ownTurn } of forgetRequestsOf(this.log, raw, state.lastUser)) {
               const body = forgetBody(this.settings, sessionId, `x${number}`, statement);
               if (!body || this.queue.result(body.request_id)) continue;
               // quiet: its outcome is told by counts only (finishedForgets).
@@ -1280,21 +1338,44 @@ export class HookMemory {
 
   // The queue keys of the batches queued for a new session (forSession: by
   // its start or by its first prompt, whichever came first) since `since`,
-  // not yet stored. Other sessions' own batches are not waited for.
+  // not yet stored. The service completes a user's batches one at a time,
+  // and starts on a saved batch once the one before it is stored. So a batch
+  // the service saved is not waited for when no earlier batch of this user
+  // (of any session) is still in the queue, and both its save and the last
+  // store of this user's queue were SAVED_SEARCHABLE_MS ago: the service can
+  // search its words by then. A batch that leans on the assistant's words
+  // (recent.mjs leansOnReplies) is waited for until it is stored: a memory
+  // of it may hold what the assistant said and the user took up. Other
+  // sessions' own batches are not waited for.
   queuedFor(sessionId, since) {
     const keys = [];
+    let first = null;
+    let earlier = false;
     for (const entry of this.queue.entries()) {
-      if (Number(entry.name.slice(0, 15)) < since) continue;
       const job = readJson(entry.file);
-      if (job && typeof job === 'object' && job.kind !== 'forget' && job.forSession === sessionId) keys.push(entry.key);
+      if (!job || typeof job !== 'object' || job.kind === 'forget') continue;
+      const ahead = earlier;
+      earlier = true;
+      if (Number(entry.name.slice(0, 15)) < since || job.forSession !== sessionId) continue;
+      if (!ahead && job.accepted && !leansOnReplies(job)) {
+        first = { key: entry.key, at: Number(job.acceptedAt) || 0 };
+      } else {
+        keys.push(entry.key);
+      }
+    }
+    if (first) {
+      // Read after the queue: the flusher notes a store before it removes the batch.
+      const storedAt = Number(this.queue.state().storedAt) || 0;
+      if (Date.now() - Math.max(first.at, storedAt) < SAVED_SEARCHABLE_MS) keys.unshift(first.key);
     }
     return keys;
   }
 
   // Wait, until `until`, while batches queued for this new session are not
-  // stored yet: each look reads the queue again, so one its start queued
-  // meanwhile is waited for too. Stops when no background sender runs to
-  // send them; starts one when they appear and none was started (`flushed`).
+  // stored or searchable yet (queuedFor): each look reads the queue again, so
+  // one its start queued meanwhile is waited for too. Stops when no
+  // background sender runs to send them; starts one when they appear and
+  // none was started (`flushed`).
   async waitQueued(sessionId, since, until, flushed) {
     const started = Date.now();
     while (Date.now() < until && this.queuedFor(sessionId, since).length > 0) {

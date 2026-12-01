@@ -28,17 +28,19 @@ import path from 'node:path';
 // holds the inherited handles, and this process waits for it (0.2 to
 // 0.5 s). PowerShell does not run without a console, so Node cannot start
 // it detached, and Node's job stops what Node starts when this process
-// exits. So a hook's start (spawnDetachedAsync) has a hidden cmd start
-// PowerShell: cmd is in Node's job, PowerShell is not (Node's job lets the
-// processes of its processes leave it), and it shares cmd's console. A
-// PowerShell still at work when a hook's time ends (a cold or busy machine
-// can take seconds) then finishes the start on its own.
+// exits. So a hidden cmd starts PowerShell: cmd is in Node's job,
+// PowerShell is not (Node's job lets the processes of its processes leave
+// it), and it shares cmd's console. A PowerShell still at work when a hook's
+// time ends (a cold or busy machine can take seconds), or when this process
+// is stopped while it waits for a start (spawnDetached), then finishes the
+// start on its own.
 //
 // The script is safe in ConstrainedLanguage mode, which PowerShell enters
 // by itself under AppLocker or WDAC script rules: cmdlets, hashtables and
 // property reads only, no .NET method. The started process is known from
 // the pid file PowerShell writes, and from the file cmd writes first, not
-// from PowerShell's exit: PowerShell stopped at LAUNCH_TIMEOUT_MS may
+// from PowerShell's exit: a PowerShell still at work when its caller stops
+// waiting (LAUNCH_TIMEOUT_MS), or one stopped at HOOK_LAUNCH_TIMEOUT_MS, may
 // already have started it. When neither file appears, nothing started, and
 // the program is started directly instead (PowerShell missing or blocked):
 // it then holds this process's handles, which the warning says.
@@ -47,9 +49,9 @@ const LAUNCH_VAR = 'QUOTEMEM_LAUNCH';
 // so it is in no job of this process's host (a host that stops its hooks'
 // process tree or job when it exits, as Cursor's CLI does on Ctrl+C, does
 // not stop it), and it gets the environment it is given, as a list. Its pid
-// counts only once cmd has written its `started` file (within 3 s): an
-// endpoint rule that stops processes WMI creates (Defender's ASR rule, an
-// EDR) leaves none. Else through the shell: Start-Process. The pid file's
+// counts only once cmd has written its `started` file (within 3 s, or until
+// no process has its pid): an endpoint rule that stops processes WMI creates
+// (Defender's ASR rule, an EDR) leaves none. Else through the shell: Start-Process. The pid file's
 // second line says which (`wmi` or `shell`).
 // One start only: whatever starts the program makes the `claim` folder
 // first, which only one process can make. The cmd WMI starts runs the
@@ -99,7 +101,9 @@ const LAUNCH_SCRIPT = [
   "$via = 'wmi'",
   `if ($c) { try { $v = Get-ChildItem Env: | ForEach-Object { $_.Name + '=' + $_.Value }; $s = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0; EnvironmentVariables = [string[]]$v }; $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $c; ProcessStartupInformation = $s } -OperationTimeoutSec ${CIM_TIMEOUT_S} -ErrorAction Stop; $t = Get-Date; if ($r.ReturnValue -eq 0) { $id = $r.ProcessId; if ($ru) { $id = $ru } } else { $free = $true } } catch { $id = $null } } else { $free = $true }`,
   '$n = 0',
-  'while ($id -and -not (Test-Path -LiteralPath $m) -and $n -lt 60) { Start-Sleep -Milliseconds 50; $n = $n + 1 }',
+  // A cmd that is gone without its `started` file (an endpoint rule stopped
+  // it) ends the wait.
+  'while ($id -and -not (Test-Path -LiteralPath $m) -and $n -lt 60) { Start-Sleep -Milliseconds 50; $n = $n + 1; if (-not (Test-Path -LiteralPath $m) -and -not (Get-Process -Id $id -ErrorAction SilentlyContinue)) { break } }',
   // WMI's cmd has not made the claim: PowerShell takes it, so that cmd
   // starts nothing. The process with its pid is that cmd only when it
   // started before WMI answered and has its command line: only then is it
@@ -119,7 +123,12 @@ const LAUNCH_SCRIPT = [
 ].join('; ');
 // Tests: the launcher as AppLocker or WDAC would run it.
 const CONSTRAINED = "$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'; ";
+// How long spawnDetached waits for PowerShell.
 const LAUNCH_TIMEOUT_MS = 10_000;
+// A hook's PowerShell (spawnDetachedAsync) is stopped only once every limit
+// of its own has passed (its WMI calls, the 3 s wait, the stop of a late
+// cmd): until then it may still finish a start that is under way.
+const HOOK_LAUNCH_TIMEOUT_MS = 25_000;
 // How long to look for cmd's own file when PowerShell gave no pid.
 const LAUNCH_SETTLE_MS = 1000;
 
@@ -356,18 +365,26 @@ function startDirectly(command, args, { env, cwd, logFile, log, mark, reason }) 
 export function spawnDetached(command, args = [], options = {}) {
   const { env = process.env, cwd, logFile = null, platform = process.platform } = options;
   if (platform !== 'win32') return spawnPlain(command, args, { env: startEnv(env), cwd, logFile });
-  const launch = prepareLaunch(command, args, options);
-  const run = spawnSync(launch.shell, launch.argv, { env: launch.env, encoding: 'utf8', windowsHide: true, timeout: LAUNCH_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
-  // PowerShell never ran (missing, blocked): nothing started.
+  const launch = prepareLaunch(command, args, options, { hook: true });
+  // Through the hidden cmd (cmdLaunch), as a hook's start: PowerShell is not
+  // in Node's job, so it is not stopped with this process. At the time limit
+  // only cmd is stopped; a PowerShell still at work finishes on its own, and
+  // the claim keeps it from starting the program a second time.
+  const viaCmd = fs.existsSync(launch.shell) ? cmdLaunch(launch, env) : null;
+  const run = viaCmd
+    ? spawnSync(viaCmd.file, viaCmd.argv, { ...viaCmd.options, timeout: LAUNCH_TIMEOUT_MS })
+    : { error: { code: 'ENOENT' }, status: null };
+  // PowerShell never ran (missing, blocked): nothing started. One that never
+  // wrote its own pid never asked for a start.
   const ran = !run.error || run.error.code === 'ETIMEDOUT';
-  const end = Date.now() + (ran ? LAUNCH_SETTLE_MS : 0);
+  const end = Date.now() + (ran && fs.existsSync(launch.self) ? LAUNCH_SETTLE_MS : 0);
   while (readPid(launch.pidFile) === null && !fs.existsSync(launch.started) && Date.now() < end) sleepSync(25);
   return finishLaunch(launch, command, args, options, ran ? `it exited ${run.status ?? run.error?.code}` : (run.error?.code ?? 'it could not run'));
 }
 
 // The files and the PowerShell command line of one Windows start.
-// `hook`: the start of spawnDetachedAsync, whose PowerShell may outlive this
-// process (it writes its own pid to `self`).
+// `hook`: PowerShell writes its own pid to `self` first (it may outlive
+// this process; spawnDetachedAsync stops it by that pid at its time limit).
 function prepareLaunch(command, args, { env = process.env, cwd, logFile = null, label = null, powershell = null, constrained = false, wmi = true, wmiDecoy = false, wmiSlow = false, psSlowMs = 0, wmiReusedPid = null }, { hook = false } = {}) {
   const nonce = randomBytes(8).toString('hex');
   const started = path.join(os.tmpdir(), `quotemem-launch-${nonce}.started`);
@@ -459,7 +476,7 @@ export function spawnDetachedAsync(command, args = [], options = {}) {
         const self = child.kill(0) ? readPid(launch.self) : null;
         if (self !== null) { try { process.kill(self); } catch { /* gone */ } }
         child.kill();
-      }, LAUNCH_TIMEOUT_MS);
+      }, HOOK_LAUNCH_TIMEOUT_MS);
       child.on('error', (error) => { clearTimeout(timer); resolve({ ran: false, why: error?.code ?? 'it could not run' }); });
       child.on('exit', (status) => { clearTimeout(timer); resolve({ ran: true, why: `it exited ${status}` }); });
     });
@@ -544,25 +561,119 @@ export function alive(pid) {
   }
 }
 
-/** The owner record a shared file carries. */
+// Linux: when a process started, in clock ticks since boot (/proc/<pid>/stat,
+// field 22). It stays the same while the process lives, whatever the clock
+// does, and a later process with the same pid has another. Null when it
+// cannot be read (not Linux, no such process).
+function linuxStartTicks(pid) {
+  if (process.platform !== 'linux') return null;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
+    return Number.isSafeInteger(ticks) && ticks >= 0 ? ticks : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What tells the process with `pid` from a later one that gets the same pid
+ * (Windows soon gives a pid again): `since`, a time no earlier than its
+ * start (this process's own start, or now for a process it has started),
+ * and on Linux `ticks`, its start in clock ticks since boot.
+ * @returns {{since: number, ticks?: number}}
+ */
+export function processIdentity(pid = process.pid) {
+  const now = Date.now();
+  const origin = Math.ceil(Number(globalThis.performance?.timeOrigin));
+  const since = pid === process.pid && Number.isFinite(origin) && origin <= now ? origin : now;
+  const ticks = linuxStartTicks(pid);
+  return ticks === null ? { since } : { since, ticks };
+}
+
+/** The owner record a shared file carries: host, boot time, pid and the pid's identity. */
 export function ownerRecord(extra = {}) {
-  return { host: hostName(), boot: bootTime(), pid: process.pid, ...extra };
+  return { host: hostName(), boot: bootTime(), pid: process.pid, ...processIdentity(), ...extra };
+}
+
+// Windows: when the process with a pid started (ms since the epoch), read by
+// PowerShell through WMI; Infinity when no process has the pid, null when it
+// cannot be told. A PowerShell start costs a few tenths of a second, so only
+// an owner that has not written its file for a while is asked about
+// (ownerGone's `quietMs`), and an answer is kept per owner (its pid and
+// `since`): one that shows the owner gone (no process, or one that started
+// after `since`) or that could not be told, for START_MEMO_MS; one that shows
+// the owner's own start, for SAME_MEMO_MS only, since the owner may exit and
+// Windows give its pid to another program.
+const START_SCRIPT = "$p = Get-CimInstance -ClassName Win32_Process -Filter ('ProcessId=' + [int]$env:QUOTEMEM_START_PID) -OperationTimeoutSec 3 -ErrorAction Stop; if ($p) { Get-Date -Date $p.CreationDate -Format 'yyyy-MM-ddTHH:mm:ss.fffzzz' } else { 'gone' }";
+const START_MEMO_MS = 30_000;
+const SAME_MEMO_MS = 2000;
+const START_SLACK_MS = 1000;
+const OWN_SLACK_MS = 10_000;
+const startMemo = new Map();
+
+function windowsStartedAt(pid, since) {
+  const key = `${pid}@${since}`;
+  const known = startMemo.get(key);
+  const keep = (started) => (started !== null && started <= since + START_SLACK_MS ? SAME_MEMO_MS : START_MEMO_MS);
+  if (known && Date.now() - known.at < keep(known.started)) return known.started;
+  let started = null;
+  try {
+    const run = spawnSync(powershellPath(), ['-NoProfile', '-NonInteractive', '-Command', START_SCRIPT], {
+      env: { ...powershellEnv(), QUOTEMEM_START_PID: String(pid) }, encoding: 'utf8', windowsHide: true, timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const line = String(run.stdout ?? '').trim().split(/\r?\n/).at(-1)?.trim() ?? '';
+    if (run.status === 0 && line === 'gone') started = Infinity;
+    else if (run.status === 0 && Number.isFinite(Date.parse(line))) started = Date.parse(line);
+  } catch {
+    started = null;
+  }
+  const now = Date.now();
+  for (const [other, entry] of startMemo) if (now - entry.at >= START_MEMO_MS) startMemo.delete(other);
+  startMemo.set(key, { started, at: now });
+  return started;
+}
+
+// Whether the live process with `pid` is a later one than the owner `data`
+// records: on Linux its start ticks differ; this process started after the
+// owner's `since`; on Windows (only once the file has not been written for
+// `quietMs`) it started after the owner's `since`. False when it cannot be
+// told.
+function pidReused(data, pid, mtimeMs, quietMs) {
+  if (process.platform === 'linux' && Number.isSafeInteger(data?.ticks)) {
+    const ticks = linuxStartTicks(pid);
+    return ticks !== null && ticks !== data.ticks;
+  }
+  // This process's own pid, in a file written well before it started (a
+  // lock handed to it was written just after its start, while it loaded).
+  if (pid === process.pid) return Number.isFinite(data?.since) && processIdentity().since > data.since + OWN_SLACK_MS;
+  if (process.platform === 'win32' && Number.isFinite(data?.since) && Number.isFinite(quietMs) && Date.now() - mtimeMs >= quietMs) {
+    const started = windowsStartedAt(pid, data.since);
+    return started !== null && started > data.since + START_SLACK_MS;
+  }
+  return false;
 }
 
 /**
  * Whether the process that wrote a shared file is gone. A file records its
- * host, boot time and pid. On this host and boot, the pid is checked; a file
- * from an earlier boot is dead whatever its pid; a file from another host
- * (a shared home folder) is dead once it has not been written for hours.
- * With `ignoreHost`, the host name is not compared (it changes with the
- * network on macOS): the boot time and pid decide alone.
+ * host, boot time, pid and the pid's identity (processIdentity). On this
+ * host and boot, the pid is checked, and a live pid that a later process got
+ * counts as gone: on Linux always (its start ticks), on Windows once the
+ * file has not been written for `quietMs` (its start time, which takes a
+ * PowerShell start to read; null: never asked). A file from an earlier boot
+ * is dead whatever its pid; a file from another host (a shared home folder)
+ * is dead once it has not been written for hours. With `ignoreHost`, the
+ * host name is not compared (it changes with the network on macOS): the
+ * boot time and pid decide alone.
+ * @param {{ignoreHost?: boolean, quietMs?: number|null}} options
  */
-export function ownerGone(data, pid, mtimeMs, { ignoreHost = false } = {}) {
+export function ownerGone(data, pid, mtimeMs, { ignoreHost = false, quietMs = null } = {}) {
   if (!ignoreHost && typeof data?.host === 'string' && data.host !== hostName()) {
     return Date.now() - mtimeMs > FOREIGN_STALE_MS;
   }
   if (Number.isFinite(data?.boot) && Math.abs(data.boot - bootTime()) > BOOT_SLACK_MS) return true;
-  return !alive(pid);
+  if (!alive(pid)) return true;
+  return pidReused(data, pid, mtimeMs, quietMs);
 }
 
 /**

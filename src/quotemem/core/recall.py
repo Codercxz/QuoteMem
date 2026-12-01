@@ -7,6 +7,8 @@ Evidence; product current reads remain memory-only.
 
 `recall_interactive` ranks the interactive (agent plugin) profile with the same routes
 and fusion plus the rules of `quotemem.core.recall_agent`; `recall_pure` is unchanged by it.
+`warm_recall` builds before a Search what its ranking reads from a scope that no query
+changes.
 """
 
 from __future__ import annotations
@@ -2256,6 +2258,20 @@ class _ScopeReading:
                 self._standings[bucket] = found
         return found
 
+    def _stacked(self) -> UnitRows:
+        """The rows `prefetch` scores against, stacked once (under ``lock``)."""
+        if self._rows is None:
+            self._rows = UnitRows([self._vectors[key] for key in self._comparable])
+        return self._rows
+
+    def warm(self, now: int) -> None:
+        """Read now what the first Search of the root reads from the whole scope: the
+        terms, the standings at ``now`` and the stacked rows (`warm_recall`)."""
+        _ = self.terms
+        self.at(now)
+        with self.lock:
+            self._stacked()
+
     def prefetch(self, asked: Sequence[AgentHit]) -> None:
         """Read the reach of each asked memory not read yet (under ``lock``).
 
@@ -2266,12 +2282,11 @@ class _ScopeReading:
                          and hit.key in self._vectors}.values(), key=lambda hit: hit.support)
         if not wanted:
             return
-        if self._rows is None:
-            self._rows = UnitRows([self._vectors[key] for key in self._comparable])
+        rows = self._stacked()
         for low in range(0, len(wanted), PREFETCH_BATCH):
             batch = wanted[low:low + PREFETCH_BATCH]
             start = bisect.bisect_right(self._supports, batch[0].support)
-            found = self._rows.tail(start).reaching(
+            found = rows.tail(start).reaching(
                 [self._vectors[hit.key] for hit in batch], CORRECTION_COSINE)
             for hit, scores in zip(batch, found, strict=True):
                 self._reached[hit.key] = {self._comparable[start + place]: score
@@ -2364,6 +2379,49 @@ def _scope_reading(
                 readings[identity] = made
         pending.set_result(made)
         return made
+
+
+def warm_recall(
+    root: RecallSnapshot,
+    query: RankingQuery,
+    policy: RecallPolicySnapshotV4,
+    *,
+    allowed_scopes: FrozenScopeGrantSetV1,
+    mode: MemoryMode,
+    cache: SnapshotRecallCache,
+    context: AgentContext | None = None,
+) -> None:
+    """Build what a ranking of the root reads from a scope that no query changes.
+
+    The scope's corpora (`prepare_recall`) and, with ``context``, the kept `_ScopeReading`
+    of `recall_interactive` with its terms, its standings at the query's time and its
+    stacked rows, exactly as the first Search of the root builds them, in ``cache``: a
+    Search of the same root, mode and forget context then finds them there. It ranks
+    nothing and calls no provider. ``query`` is a keyword query (``lexical_only``): what is
+    built depends only on its root, time and mode, on the forget context and on whether
+    the query asks what the assistant said (a warmed reading is for queries that do not).
+    An ``as_of`` read keeps no reading, so only its corpora are built.
+
+    Args:
+        root: The read pin's snapshot.
+        query: A frozen keyword query of the read.
+        policy: The released v4 policy.
+        allowed_scopes: Frozen exact singleton authorization.
+        mode: The read's mode.
+        cache: The root's corpus cache, which keeps what is built.
+        context: The scope's marks, recorded shadow and request finder, for an
+            interactive read with nothing withheld; None builds the corpora alone.
+
+    Raises:
+        QuoteMemError: As `prepare_recall`.
+    """
+    prepared = prepare_recall(root, query, policy, allowed_scopes=allowed_scopes, mode=mode,
+                              cache=cache, lexical_only=True)
+    if context is None or query.as_of is not None:
+        return
+    now = query.query_time
+    _scope_reading(root, prepared, context, cache, hidden=None, asks_assistant=False, now=now,
+                   held=False, own=True, kept=True).warm(now)
 
 
 def _agent_hit(

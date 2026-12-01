@@ -1029,6 +1029,7 @@ class OwnerRounds:
                                  token=embedding_state_token(control), clock=owner.clock,
                                  authorize=owner.check),
             provider=owner.embedder, store=writer, reader=writer,
+            renames=agent_release(owner.policy),
         )
         owner.mark_stage("commit")
         judged.committed = commit_round(

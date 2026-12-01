@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from typing import Final
 
 from quotemem.core.entities import QuoteSpanV1
-from quotemem.core.forget_match import named_ties
+from quotemem.core.forget_match import TIES, named_ties, ties, word_ties
 from quotemem.core.forgotten_names import cut, occurrences
 from quotemem.core.recall_agent import GENERIC, content_terms, word_stem
 
@@ -69,22 +69,49 @@ def supports(statement: str, quoted: Sequence[str]) -> bool:
     return bool(wanted) and wanted <= _held(quoted)
 
 
-def supports_cut(statement: str, before: Sequence[str], after: Sequence[str]) -> bool:
+def whom(text: str) -> frozenset[str]:
+    """The ties by which a text names whom it is about: those of its person or animal words
+    that each name one (`forget_match.named_ties`: "猫" names "cat"), or else all those its
+    words cover ("sister" covers an older and a younger one)."""
+    return named_ties(text) or ties(text)
+
+
+def shows_whom(statement: str, text: str) -> bool:
+    """Whether a text shows whom a statement names by a person or animal word: the ties the
+    statement's words each name, or, for a word covering several ("sister"), a word of the
+    text naming some of them and no other ("My sister", "我妹妹")."""
+    named = named_ties(statement)
+    if named:
+        return named <= named_ties(text)
+    covered = ties(statement)
+    return any(found <= covered for found in word_ties(text))
+
+
+def supports_cut(statement: str, before: Sequence[str], after: Sequence[str],
+                 about: str | None = None) -> bool:
     """Whether quotes cut around an old name (``after``) still support the statement the
     uncut ones (``before``) supported: the statement names whom it is about by a person or
-    animal word ("The user's parrot ..."), ``after`` shows that word ("My parrot", "我的狗"),
-    and every word of the statement ``after`` does not hold, ``before`` did not hold either
-    (the English words of a statement quoting Chinese) or is that word."""
-    ties = named_ties(statement)
-    if not ties or not ties <= named_ties(" ".join(after)):
+    animal word ("The user's parrot ..."), ``after`` shows that word ("My parrot", "我的狗";
+    `shows_whom`), and every word of the statement ``after`` does not hold, ``before`` did
+    not hold either (the English words of a statement quoting Chinese) or is that word.
+    With ``about``, whom the statement is about is read from that description of it ("the
+    user's older sister" of "The user's older sister gave birth to a daughter.")."""
+    subject = about or statement
+    found = whom(subject)
+    if not found or not shows_whom(subject, " ".join(after)):
         return False
     wanted = {word_stem(term) for term in content_terms(statement)} - GENERIC
+    words = {word for word in TIES if word.isascii() and re.search(
+        r"\b" + re.escape(word) + r"\b", subject.lower())}
     return bool(wanted) and wanted - _held(after) <= (wanted - _held(before)) | {
-        word_stem(tie) for tie in ties}
+        word_stem(tie) for tie in found} | {word_stem(word) for word in words}
 
 
+_HAN_TIE_WORDS: Final = "|".join(sorted(
+    (re.escape(word) for word in TIES if not word.isascii()), key=len, reverse=True))
 _TIE_PHRASE: Final = re.compile(
-    r"\b(?:[Mm]y|[Oo]ur)(?:\s+[A-Za-z]+){1,2}\b|我们?的[\u4e00-\u9fff]{1,2}")
+    r"\b(?:[Mm]y|[Oo]ur)(?:\s+[A-Za-z]+){1,2}\b|我们?的[\u4e00-\u9fff]{1,2}"
+    r"|我们?(?:" + _HAN_TIE_WORDS + r")")
 
 
 def tie_span(statement: str, text: str, name: str) -> tuple[int, int] | None:
@@ -92,15 +119,14 @@ def tie_span(statement: str, text: str, name: str) -> tuple[int, int] | None:
     the statement names whom it is about by, and no form of the name: "My parrot" of "My
     parrot is called Kiwi. Kiwi is five years old." for "The user's parrot is five years
     old."; None when there is none."""
-    ties = named_ties(statement)
-    if not ties:
+    if not whom(statement):
         return None
     for found in _TIE_PHRASE.finditer(text):
         start = found.start()
         for end in sorted({found.start() + len(found.group(0)[:size]) for size in range(
                 1, len(found.group(0)) + 1)}):
             phrase = text[start:end]
-            if ties <= named_ties(phrase) and not occurrences(name, phrase) and (
+            if shows_whom(statement, phrase) and not occurrences(name, phrase) and (
                     end == len(text) or not text[end].isalnum() or _HAN.match(text[end - 1])):
                 return start, end
     return None

@@ -2,6 +2,192 @@
 
 All notable changes to QuoteMem are listed here. Dates are UTC.
 
+## 0.3.4 - 2026-12-01
+
+- **On Windows, a lock left by a plugin process that ended is freed
+  sooner.** When Windows has given that process's id to another program,
+  the plugins tell by its start time that it is a later process, and take
+  the lock without waiting out its time limit. On Linux every lock check
+  reads the start.
+- **`quotemem stop` on Windows stops only the service it recorded.** A
+  program that got the recorded service's process id later is left
+  running, and a process the service starts while it is being stopped is
+  stopped too.
+- **A background start on Windows goes on at once when its first way is
+  stopped.** When an endpoint rule stops the process that WMI created, the
+  start goes on through the shell at once, not after 3 seconds.
+- **A background start on Windows finishes when the process that waited for
+  it is stopped.** The start of the memory service, and the start of the
+  background sender when an agent tool exits, now run outside that
+  process's job, as a hook's start already did, so a tool that is stopped
+  meanwhile does not cut them off.
+- **A slow background start on Windows is not cut short.** A hook's
+  PowerShell that is still within its own time limits now finishes the
+  start through WMI, instead of being stopped after 10 seconds.
+- **A forget's confirm reads more before it answers `verified`.** A forget
+  by statement now reads every version of a memory that History shows and
+  every saved sentence that Search delivers for the names, codes, e-mail
+  addresses, dates and amounts the request names of what it took, as written
+  and in other forms written in digits ("3 November 2015" for "3/11/2015",
+  "52000 pounds" for "£52,000"), and for the codes it took. For a request that
+  states a fact by its verb and names alone ("forget that I worked at
+  Northwind"), it reads those names in the memories the confirm hid and in a
+  text that states the fact of the user again. It answers `incomplete` when
+  one is still there. A year, an ordinal, or a date or amount the request
+  does not name, is no value of its own, nor is the name of someone whose
+  detail the request asks ("forget where Pavel lives"). See
+  docs/forgetting.md.
+- **A request to forget is not stored as a memory.** In the `agent` Add mode,
+  a turn that only asks to forget ("forget Pemberley Analytics") stores no
+  memory of the request, nor does a turn asking to forget a value of the
+  user's own or, in English, to delete one ("Remove my old passport number
+  533180942 please."). A
+  fact told after such an ask leaves out a name the ask gives where it names
+  that name as replaced ("Forget my old gym Ironworks, I train at Peak
+  Fitness now." stores "The user trains at Peak Fitness now."), and a number
+  the ask gives where it follows "not", "instead of", "rather than" or "no
+  longer" (", not 555-0100"). A fact told after a dash or in a clause of its
+  own subject is stored, and a change told with a name ("Forget Paris, let's
+  do Rome instead."), a plan the user calls off ("Forget dinner tonight, I'm
+  too tired.") or a "Forget it, ..." that sets something aside is no
+  request. See docs/forgetting.md.
+- **A forget reads more ways of saying a value ended.** A memory or saved
+  sentence about the user's brother, club or anyone or anything else of the
+  user's that the forgotten fact is about ("My brother no longer works at
+  ...", "The book club ...", "Mom ..."), the forgotten thing's value before
+  the words that end it ("so 1745 is no longer valid", "the old 365102 is
+  cancelled", "My old PIN, 5521, no longer works", an e-mail address, and the
+  same Chinese forms), "We moved out of ...", "I changed my PIN from ...",
+  "Previously, I ...", "... and not ...", "... any longer" and "... is no
+  longer my dentist" now go with the forgotten value, or lose the words that
+  name it. When the old memory goes only with its sentence, the model reads
+  the memories that name its value as ended too. A memory that also states
+  the new value keeps it ("The user's door code is 2960.").
+- **A forget reads whom a sentence is about.** Beside a forgotten "I work at
+  the office", "I left the office at 6pm" stays; beside a forgotten locker
+  number 305, "My sister's locker 305 was replaced" and "Bus 305 was
+  cancelled" stay; beside a forgotten door code 4402, "My old library card
+  4402 has expired" stays; and beside a forgotten "My sister works at Kestrel
+  Bakery", "My former boss Hana opened Kestrel Bakery last year" stays. The
+  model reads the user's leavings of a place named right after "left", with
+  no "former" or "previous" before it ("I left Ruijin Hospital after eight
+  years", "I left Saint Elwin late last night"), names before words such as
+  "is closed", "was cancelled" or
+  "expired" ("the hospital pharmacy is closed on Sundays") and "... and not
+  ..." about someone else, and those it finds tell nothing of the forgotten
+  fact stay. "My dad" and "Dad" are read as the user's father, and "My kids"
+  as the user's children.
+- **A change keeps its new value.** For a request for the old value, a
+  Chinese sentence telling what a value changed to loses only the old value
+  it names before the verb, in whatever words the forgotten memory's own
+  sentence gave it.
+- **A forget of a bare name reads the memories that show it.** When no memory
+  or sentence is read as stating a request that names a name, code or e-mail
+  address alone ("forget Halvorsen Shipping", "Can you forget Halvorsen
+  Shipping?"), and a memory names it as ended, the model reads the memories
+  that show it, past ones too, and those it confirms go.
+- **A forget of a detail keeps the rest.** In the `agent` Add mode, a request
+  that asks only the age of the user's child, grandchild, sibling, niece,
+  nephew or pet animal (a dog, a cat and the like), such as "forget my son's
+  age" or "forget how old my daughter is", rewords a memory that only names
+  them or says the user has them ("The user's 7-year-old son is named Leo."
+  becomes "The user's son is named Leo.") and withholds the age from that
+  memory's quotes, when no other memory about them shows the name. When
+  another memory about them shows it ("Leo loves trains."), the request is
+  read as any other forget, and the name goes with the age. A memory that
+  gives the age in any other way is not reworded to leave it out. A breed
+  said as the pet's own noun ("Biscuit is my corgi.") is reworded the same
+  way for "forget what breed my dog is" in a memory that only names the dog
+  or says the user has one, and the dog and its name stay. Such a memory, or
+  one with an age, is forgotten whole instead when its sentence says more
+  than the reworded memories keep ("turned seven", "labs are the best"). A
+  request that says more than the age ("how old my son was when he broke his
+  arm", "my daughter's age group", "my son's age and his name") is read as
+  any other forget. The age of another person or thing ("my friend has a son
+  aged 9", "a 3-year-old cat") is not read as the age asked about.
+- **A reworded memory names the person once.** In the `agent` Add mode, after
+  a forgotten name that stood before its tie ("Anna, the user's sister, lives
+  in Berlin."), the reworded memory reads "The user's sister lives in
+  Berlin.".
+- **The plugins hear a plain request to forget.** A labelled value without
+  "my" ("forget the code 4417", "forget the door code 1745", "forget the old
+  gate code") now starts a forget, and so does a name or a value with more
+  said: the memory named ("drop Quillon from your memory"), a reason after it
+  that says it was a person, a place or a value of the user's life ("forget
+  Oriel, she is not my therapist any more", "forget 7731, my door code is
+  2208 now"). Only the name or value is forgotten. "I moved, so forget my
+  old address", "Delete everything you know about Marisol Vega." and the
+  Chinese forms (忘掉门禁码6628, 忘掉那个叫顾北的人) start one too. A name or
+  a value alone ("Forget Greta Olsen.", "Forget Dr. Pepper.", "Forget
+  A100.", 忘掉林知远), a name after a change told before it ("I broke up with
+  Severin. Forget Severin.", "I heard Messi left Barcelona. Forget
+  Barcelona.", 我妈从北京搬走了，忘掉北京吧, "We broke up. Forget Romeo."),
+  words that only mention forgetting
+  ("forget Python, use Rust", "forget it", "I forgot my keys", "Delete
+  everything you know about Roman emperors and quiz me.", 忘记吃药了, 忘掉孤独吧)
+  and a word dropped from the talk ("Actually, forget Redux.", "Forget
+  Tokyo.", "Forget all about Paris.") start none.
+- **A forget of a name alone takes the whole person.** A statement that is
+  only a name ("Marbury", "Prof. Ingersoll", "沈若溪") forgets every memory
+  of the one person the store holds under that name, as "everything about
+  Marbury" does, including the one that says who they are. Only a person is
+  taken so: a place, a firm or a pet of that name is not. A name with a
+  title takes only a person with that title or none: "Prof. Lee" never takes
+  the dentist "Dr. Lee", and the dentist's memory stays readable.
+- **A title is no name.** Forgetting "Prof. Hartigan" forgets Hartigan: the
+  memories of another professor ("Prof. Marchetti chairs my committee") stay
+  readable and searchable. A word that is a title elsewhere is still a name
+  when it names someone ("a dog named Lady", "Nana").
+- **What you just said is recalled at once.** In the plugins, a memory
+  question of a user with no forget on record now also gets the user's own
+  messages of the last minutes that the service cannot search yet, in this
+  chat or another chat of the same agent on this computer. They come from
+  the plugin's own files, first in the memory block and marked as said
+  recently, with the redaction of what is sent. The service's Search answer
+  now says whether its user has any forget on record, of any age and made
+  in any way (the `x-quotemem-forgets` header): none comes when it says so,
+  or when it does not say. None comes
+  for a week after a forget made through the plugins on this computer, or
+  while a forget or a message of the user with a word of forgetting waits
+  in a plugin's files on this computer, and none from a chat in which the
+  user or the assistant stated or announced a password, a key, a token or
+  a code. An MCP server that saves no chat now notes the time of a forget,
+  with no words, for this.
+- **A new chat's first question waits less.** In the plugins, the first
+  memory question of a new chat waits for another chat's first turn only
+  for 0.8 s after the service saved it, when it has no earlier batch of the
+  user to complete first: the service can search it by then. Behind an
+  earlier batch it waits until that one is stored and 0.8 s more, or until
+  it is stored. It waits for a chat's later turns until they are stored:
+  the service reads them with the turns before, and the user may take up
+  what the assistant said. It still waits at most 3 s.
+- **The first Search after new memories is faster on a long history.** The
+  service now splits its largest vector products over up to 4 threads, so
+  reading the statuses of a long user's memories again takes less time. And
+  when the user searched in the last 10 minutes, an Add builds, before it
+  answers, what the user's next Search reads from all of the user's
+  memories, so that Search does not. Results are unchanged.
+- **A finished turn is sent sooner.** The plugins' background sender now
+  sends a batch queued while it waits to read a saved one again at once,
+  not after that read.
+- **A name correction rewords memories about the renamed one that state the
+  old name.** In the agent mode, after "my coworker is called Priyanka, not
+  Priya", a memory about the coworker that states the old name, an event too,
+  can say "the user's coworker" in its place: "Priya is moving to the design
+  team." becomes "The user's coworker is moving to the design team." and
+  quotes "is moving to the design team." and "my coworker". The description
+  takes the name's place only where the name reads as the person: as the
+  subject that starts the memory, in a list with the user ("Priya and the
+  user"), after "with" or a verb such as "met", or before "'s" and a word
+  for a relative, a friend, a pet or the like that ends its phrase ("Priya's
+  husband", "Priya's two kids", "Priya's boss", but not "Priya's kids'
+  school"). It takes no other place, as in "moved to Austin", "Joe's Pizza"
+  or "at Joe's", and no memory that is not about the renamed one changes
+  this way. A memory that only says who the old name was ("Raj is the user's
+  friend.") shows as possibly outdated. A correction that revises the
+  naming memory, worded "my manager is Jim, not Tom", is read as one change
+  of the name; an update worded "Jim is my manager now, not Tom" is not.
+
 ## 0.3.3 - 2026-11-28
 
 - **A day with a time of day is dated.** "next Tuesday at 3 pm", "at 9 am

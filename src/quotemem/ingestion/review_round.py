@@ -34,6 +34,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Final, Protocol, get_args
 
 from quotemem.core.add_read_view import AddReadView, Sigma, span_sigma
+from quotemem.core.descriptor_repair import descriptor_change
 from quotemem.core.entities import (
     EntityChoiceV1,
     MemoryKind,
@@ -77,6 +78,7 @@ from quotemem.core.semantic import SourceTimeExpressionV1
 from quotemem.core.semantic_embedding import StatementEmbeddingEntryV1, StatementEmbeddingV1
 from quotemem.core.sensitivity import SensitivityClass
 from quotemem.core.snapshot_memo import snapshot_rows
+from quotemem.core.statement import is_name, name_norm
 from quotemem.core.vector_score import UnitRows, unit_vector
 from quotemem.ingestion.extraction_admission import (
     AdmittedFact,
@@ -986,10 +988,24 @@ def _kinds(members: Iterable[PreparedMemberV1]) -> dict[PositionKey | str, Memor
     return found
 
 
+def _renames(statement: str, head: MemorySnapshotV2) -> bool:
+    """Whether a statement gives a new name in place of the one a naming head gives: it is
+    "<subject> is [named] NEW, not OLD" (``core.descriptor_repair.descriptor_change``) with
+    two names, and the head gives OLD as a name ("The user's manager is Jim, not Tom."
+    beside "The user's manager is named Tom.")."""
+    change = descriptor_change(statement)
+    if change is None or not (is_name(change.old) and is_name(change.new)):
+        return False
+    old = name_norm(change.old)
+    return any(annotation.name_kind == "name" and name_norm(annotation.name) == old
+               for annotation in head.naming)
+
+
 def _replaced(members: Iterable[PreparedMemberV1]) -> dict[PositionKey, frozenset[str]]:
     """By member, the issued heads its statement replaces with one new value
-    (``judge_structure.one_replacement``). A sensitive member is never read so: its other
-    words may state a special-category fact the judge counted."""
+    (``judge_structure.one_replacement``), a naming head's name among them (`_renames`). A
+    sensitive member is never read so: its other words may state a special-category fact
+    the judge counted."""
     found: dict[PositionKey, frozenset[str]] = {}
     for item in members:
         proposal = item.loaded.proposal
@@ -998,7 +1014,8 @@ def _replaced(members: Iterable[PreparedMemberV1]) -> dict[PositionKey, frozense
         named = frozenset(
             target.object_id for target in item.nomination.targets
             if target.kind == "head" and target.version is not None
-            and one_replacement(proposal.statement, target.version.snapshot.statement))
+            and (one_replacement(proposal.statement, target.version.snapshot.statement)
+                 or _renames(proposal.statement, target.version.snapshot)))
         if named:
             found[item.position_key] = named
     return found

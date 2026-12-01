@@ -18,6 +18,8 @@ runtime's request lifetime, as an HTTP request does, so a shutdown drains it.
   result, so the gateway can let a client read one back while new Adds are
   deferred, and count an Add sent with ``Prefer: respond-async`` as in flight
   until its extraction finished.
+- ``forgets_on_record``: whether a user has any forget on record, which the gateway
+  tells a plugin with each Search answer (``x-quotemem-forgets``).
 - ``retire``: ends, without a successor, the active memories most of whose
   quoted words are given ranges (``api.memory_retire``); a rebuild's replay of
   the memories its journal names as ``retired``.
@@ -78,6 +80,7 @@ from quotemem.service.lifecycle import ServiceLifetime, ServiceUnavailable
 from quotemem.service.runtime import BenchController, ControllerFactory
 from quotemem.store.add_outcome import read_admitted_add
 from quotemem.store.consent_withdrawal import withdraw_consent
+from quotemem.store.erasure_gate import known_gate
 from quotemem.store.indexed import (
     MAX_PAGE_SIZE,
     CandidateRows,
@@ -92,6 +95,9 @@ type RepairAction = Literal["inspect", "resume", "skip"]
 type RepairPolicy = Literal["off", "resume", "skip"]
 
 DETAILS_TTL_MS = 5_000
+FORGET_CONTROLS = ("forget_shadow", "forget_marks", "forget_withdrawn", "forget_kept",
+                   "forget_add", "forget_handled")
+"""The Controls of a scope that only a forget writes (`AgentStore.forgets_on_record`)."""
 MAX_ERASE_SOURCES = 512
 """Sources per privacy erase: ``_PrivacyEraseInputV1``'s bound."""
 DRAIN_TIMEOUT_SECONDS = 120.0
@@ -449,6 +455,39 @@ class AgentStore:
             if writer.get_control(f"scope:{scope.scope_id}") is None:
                 return None
             return writer.get_counter(f"erase_epoch:{scope.scope_id}")
+
+        try:
+            return self._admitted(read)
+        except QuoteMemError:
+            return None
+
+    def forgets_on_record(self, user_id: str) -> bool | None:
+        """Whether the user has any forget on record, of any age and from any route; None
+        while the store is closed or cannot be read.
+
+        One is on record once the user's scope holds what a forget leaves: an advanced
+        erase, tombstone or consent counter (a forget that erased, a deleted user), a
+        forget Control (`FORGET_CONTROLS`: an in-chat forget's marks, withdrawals and
+        outcomes, a forget's shadow, what a forget kept or planned, a request any route
+        handled), or a forget that the store's erasure gate runs, queues or withholds for
+        now. A user being deleted has one; a user the store never saw has none.
+        """
+        def read(captured: _Captured) -> bool:
+            writer = captured.ready.writer
+            scope = self._scope(captured, user_id)
+            if self.deleting(user_id):
+                return True
+            if writer.get_control(f"scope:{scope.scope_id}") is None:
+                return False
+            if any(writer.get_counter(f"{name}:{scope.scope_id}") > 0
+                   for name in ("erase_epoch", "tombstone_seq", "consent_epoch")):
+                return True
+            if any(writer.get_control(f"{name}:{scope.scope_id}") is not None
+                   for name in FORGET_CONTROLS):
+                return True
+            gate = known_gate(writer)
+            return gate is not None and (
+                gate.busy(scope.scope_id) or bool(gate.withheld(scope.scope_id)))
 
         try:
             return self._admitted(read)

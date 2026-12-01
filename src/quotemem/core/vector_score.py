@@ -11,8 +11,11 @@ import ctypes
 import functools
 import math
 import operator
+import os
+import threading
 from array import array
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
@@ -317,11 +320,17 @@ class UnitRows:
         threads = _blas_threads()
         if threads is None:
             return np.einsum("kj,ij->ki", stacked, matrix)
-        previous = threads(1)
-        try:
-            return stacked @ matrix.T
-        finally:
-            threads(previous)
+        parts = _product_parts(len(queries), matrix.shape[0], matrix.shape[1])
+        if parts == 1:
+            return _single_thread_product(threads, stacked, matrix)
+        # A large product is split by rows over a few pool threads, each a
+        # single-threaded BLAS product (numpy releases the GIL meanwhile): the
+        # same products in another summation order, within the same margin.
+        bounds = np.linspace(0, matrix.shape[0], parts + 1, dtype=np.int64).tolist()
+        pool = _product_pool()
+        futures = [pool.submit(_single_thread_product, threads, stacked, matrix[low:high])
+                   for low, high in zip(bounds, bounds[1:], strict=False)]
+        return np.concatenate([future.result() for future in futures], axis=1)
 
     def _finish(self, products: UnitArray, query: UnitVector) -> list[float]:
         """Round one query's fast products; sum exactly only those near a boundary."""
@@ -337,6 +346,48 @@ class UnitRows:
             if low == _rounded(value + _FAST_MARGIN):
                 return low
         return _rounded(math.fsum(map(operator.mul, query, self.rows[index])))
+
+
+_PARALLEL_PRODUCT_WORK = 1 << 26
+"""Multiply-adds of one product (queries x rows x dimensions) from which it is split."""
+
+_PRODUCT_WORKERS = max(1, min(4, (os.cpu_count() or 1) // 2))
+"""Pool threads a split product uses: at most 4, and half of this computer's CPUs."""
+
+_PRODUCT_POOL: list[ThreadPoolExecutor] = []
+_PRODUCT_POOL_LOCK = threading.Lock()
+
+
+def _product_parts(queries: int, rows: int, dimensions: int) -> int:
+    """How many row blocks one product is split into: 1 below `_PARALLEL_PRODUCT_WORK`."""
+    if _PRODUCT_WORKERS < 2 or queries * rows * dimensions < _PARALLEL_PRODUCT_WORK:
+        return 1
+    return min(_PRODUCT_WORKERS, rows)
+
+
+def _product_pool() -> ThreadPoolExecutor:
+    """The process's pool for split products, started at its first use.
+
+    Its threads wait on a queue between products, so no BLAS thread pool is
+    started or kept spinning (`UnitRows.cosines_many`).
+    """
+    with _PRODUCT_POOL_LOCK:
+        if not _PRODUCT_POOL:
+            _PRODUCT_POOL.append(ThreadPoolExecutor(
+                max_workers=_PRODUCT_WORKERS, thread_name_prefix="quotemem-product",
+            ))
+        return _PRODUCT_POOL[0]
+
+
+def _single_thread_product(
+    threads: Callable[[int], int], stacked: UnitArray, matrix: UnitArray,
+) -> UnitArray:
+    """``stacked @ matrix.T`` with OpenBLAS set to one thread for the calling thread."""
+    previous = threads(1)
+    try:
+        return stacked @ matrix.T
+    finally:
+        threads(previous)
 
 
 @functools.cache

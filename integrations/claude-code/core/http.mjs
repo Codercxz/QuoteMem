@@ -59,8 +59,10 @@ function startOnRefusal(settings, error) {
 /**
  * POST a JSON body to `settings.url + route`.
  * @param {object} [headers] - extra request headers (e.g. `prefer`).
- * @returns {Promise<{status: number, data: any, retryAfter: string|undefined}>}
- *   rejects on a transport error or when `signal` aborts.
+ * @returns {Promise<{status: number, data: any, retryAfter: string|undefined,
+ *   forgets: string|undefined}>} `forgets`: the answer's x-quotemem-forgets header (a
+ *   Search answer's: whether its user has a forget on record). Rejects on a transport
+ *   error or when `signal` aborts.
  */
 export async function postJson(settings, route, body, signal, headers = {}) {
   // A service on this computer that was started on demand creates its
@@ -140,7 +142,10 @@ async function postOnce(settings, route, body, signal, headers) {
     } catch {
       data = null;
     }
-    return { status: answer.status, data, retryAfter: answer.headers['retry-after'] };
+    return {
+      status: answer.status, data, retryAfter: answer.headers['retry-after'],
+      forgets: answer.headers['x-quotemem-forgets'],
+    };
   } finally {
     connection?.close();
   }

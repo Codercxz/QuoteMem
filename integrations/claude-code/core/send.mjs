@@ -24,13 +24,15 @@ const POLL_HINT_MAX_MS = 60_000;
 
 /**
  * POST one /memory/add job and say what to do next.
- * @returns {Promise<{kind: 'stored', outcome: string, forgets: object[]} | {kind: 'pending', delay: number|null}
+ * @returns {Promise<{kind: 'stored', outcome: string, forgets: object[], asked: number}
+ *   | {kind: 'pending', delay: number|null}
  *   | {kind: 'deferred', delay: number}
  *   | {kind: 'error', why: string}
  *   | {kind: 'retry', why: string, delay: number|null} | {kind: 'held', why: string} | {kind: 'auth', status: number, why: string}
  *   | {kind: 'rotate'} | {kind: 'drop', why: string}>}
  *   `stored`: `forgets` is what the service's in-chat forget did for a
- *   request in the batch (chatForgetsOf: counts only, no words).
+ *   request in the batch (chatForgetsOf: counts only, no words); `asked`,
+ *   how many requests to forget it read in the batch, whatever their outcome.
  *   `pending`: the service saved the batch and completes it by itself; send
  *   the job again unchanged after `delay` (the service's Retry-After), else
  *   pollDelayMs later, to read the result.
@@ -59,7 +61,9 @@ export async function sendAdd(settings, job, signal) {
     const outcome = data?.outcome && typeof data.outcome === 'object'
       ? Object.entries(data.outcome).map(([k, v]) => `${k}=${Number(v) || 0}`).join(' ')
       : '';
-    return { kind: 'stored', outcome, forgets: chatForgetsOf(data) };
+    // `asked`: the requests to forget the service read in the batch, any outcome.
+    const asked = Array.isArray(data?.agent?.forgets) ? data.agent.forgets.length : 0;
+    return { kind: 'stored', outcome, forgets: chatForgetsOf(data), asked };
   }
   // The agent service's daily spend cap: the batch is kept until the reset.
   if (status === 429 && code === 'spend_cap_reached') return { kind: 'deferred', delay: deferMs(response) };

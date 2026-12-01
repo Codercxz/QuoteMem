@@ -149,7 +149,7 @@ export async function handle(event, input, { env = process.env } = {}) {
   // A prompt waits for a queued forget only as long as its guard leaves room
   // for the recall. idleWait: a chat's last turns are saved once it has been
   // idle for QUOTEMEM_IDLE_FLUSH_MS, by a background flusher that waits.
-  const memory = new HookMemory({ settings, log, host: HOST, label: 'Codex plugin', env, forgetWaitMs: forgetWaitWithin(GUARD_MS.UserPromptSubmit, settings), idleWait: true });
+  const memory = new HookMemory({ settings, log, host: HOST, label: 'Codex plugin', env, forgetWaitMs: forgetWaitWithin(GUARD_MS.UserPromptSubmit, settings), idleWait: true, listFolder: true });
   idleArm = () => memory.armIdle();
 
   if (event === 'flush') {

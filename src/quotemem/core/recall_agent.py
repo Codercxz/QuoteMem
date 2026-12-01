@@ -591,18 +591,50 @@ def _han_bigrams(text: str) -> list[str]:
     return [term for term in terms if len(term) == 2 and all(own_token(c) for c in term)]
 
 
+# Titles before a name name no one: as a shadow name, "Prof" would hide every memory of any
+# professor (`_names`).
+_NAME_TITLES: Final = frozenset({
+    *_TITLES, "professor", "doctor", "captain", "coach", "judge", "aunt", "auntie", "uncle",
+    "grandma", "grandpa", "granny", "nana", "cousin", "sir", "dame", "lady", "lord", "miss",
+    "mister", "madam", "madame", "father", "reverend", "rabbi", "pastor", "bishop", "saint",
+    "president", "senator", "governor", "mayor", "officer", "detective", "sergeant",
+    "lieutenant", "colonel", "admiral"})
+
+
+def _titled(before: str) -> bool:
+    """Whether a text ends with the period of a title ("… Prof.", "… Dr."), so the word after
+    it goes on the same sentence."""
+    words = before[:-1].split() if before.endswith(".") else []
+    return bool(words) and words[-1].lstrip("(\"'“‘").lower() in _TITLES
+
+
+def _title_before_name(word: str, after: str) -> bool:
+    """Whether a title word (`_NAME_TITLES`) stands as a title, before a name: a short one
+    ("Prof", `_TITLES`) before its period or a space and a capital ("Prof. Hartigan"), a long
+    one before a space and a capital ("Captain Merriweather"). The same word ending a sentence
+    or before a lower-case word is a name ("is named Lady.", "Nana every Sunday")."""
+    found = re.match(r"\.?[ \t]+(\w)" if word in _TITLES else r"[ \t]+(\w)", after)
+    return found is not None and found.group(1).isupper()
+
+
 def _names(text: str, *, anywhere: bool) -> set[str]:
     """Capitalized Latin words of four letters or more that are names, as their terms, and
     the shorter given names a text gives a person or an animal (`_SHORT_NAMED`: "A person is
     named Tom.", "Amy is the user's coworker.", "Ben's name").
 
     A word that opens a sentence is a name only when ``anywhere`` (a Han-dominant text,
-    where a Latin word is a name wherever it stands); a date word never is.
+    where a Latin word is a name wherever it stands); a date word never is, nor a title before
+    a name (`_NAME_TITLES`: "Prof" of "Prof. Hartigan", "Captain" of "Captain Merriweather";
+    `_title_before_name`), and the word after a title's period ("Prof. Hartigan") opens no
+    sentence.
     """
     found: set[str] = set()
     for match in _CAPITALIZED.finditer(text):
+        word = match.group().lower()
+        if word in _NAME_TITLES and _title_before_name(word, text[match.end():]):
+            continue
         before = text[:match.start()].rstrip(" \t\"'“‘(「『-—–")
-        if not anywhere and (not before or before[-1] in _SENTENCE_END):
+        if not anywhere and (not before or (before[-1] in _SENTENCE_END and not _titled(before))):
             continue
         for term in token_seq(match.group()):
             if len(term) >= 4 and term not in CALENDAR and term not in ORG_SUFFIX:

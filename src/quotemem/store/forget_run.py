@@ -113,13 +113,16 @@ from quotemem.core.forget import (
     ForgetWithheldSourceV1,
 )
 from quotemem.core.forget_detail import (
+    DetailRequest,
     attribute,
     attribute_reworded,
+    breed_remainder,
     detail_question,
     detail_request,
     detail_values,
     detail_words,
     existence_leads,
+    names_only,
     quote_ranges,
 )
 from quotemem.core.forget_match import TIES, asks_name, naming_tie, other_subject
@@ -1144,6 +1147,14 @@ class ForgetOwner:
                     if (text := _quoted_text(txn, span)) is not None]
                 return tuple((part,) for part in dict.fromkeys(parts)
                              if read.p_span(part))[:MAX_SUPPORT_GROUPS]
+            # An English quote whose breed is the thing's own noun ("Biscuit is my corgi")
+            # keeps the rest of what it said around it ("Biscuit is my"): each group of the
+            # head's own rests on its runs (`breed_remainder`), for a wording that only names
+            # the thing or says the user has it (`names_only`).
+            remainder = _breed_groups(txn, read, snapshot, attributed) if names_only(
+                wording.statement, attributed[0]) else ()
+            if remainder:
+                return remainder
         shown = shown_terms if forgotten.any_script else support_words
         removed = left_out(snapshot.statement, wording.statement)
         forms = [value_pattern(form) for form in removed]
@@ -2787,7 +2798,10 @@ class ForgetOwner:
                     for text in quoted):
                 return None
             whole = frozenset((span.evidence_id, span.byte_start, span.byte_end)
-                              for span in group) in own
+                              for span in group) in own or (
+                attributed is not None and attributed[0].aspect == "breed"
+                and names_only(wording.statement, attributed[0])
+                and _breed_group(txn, snapshot, attributed, wording.statement, group))
             if not whole and not _carried(
                     probe, [text for text in quoted if text is not None],
                     any_script=forgotten.any_script, given=snapshot.statement, ever=ever):
@@ -4993,6 +5007,61 @@ def _carried(statement: str, quoted: Sequence[str], *, any_script: bool,
     # translated place, "Huangshan" for "黄山") is not asked of the kept parts.
     unshowable = read(given) - read(ever) if given and ever else frozenset[str]()
     return read(statement) - unshowable <= read(" ".join(quoted))
+
+
+def _breed_groups(txn: TxnRows, read: Readability, snapshot: MemorySnapshotV2,
+                  attributed: tuple[DetailRequest, list[str]],
+                  ) -> tuple[tuple[QuoteSpanV1, ...], ...]:
+    """The groups a rewording without a breed rests on over English quotes: each group of the
+    head's own, every quote of it cut to the runs it keeps around the breed
+    (`breed_remainder`), every run readable; none when a quote is in another script or
+    shows no breed."""
+    groups: list[tuple[QuoteSpanV1, ...]] = []
+    for group in snapshot.support_groups:
+        parts: list[QuoteSpanV1] = []
+        for index in group:
+            span = snapshot.quote_spans[index]
+            text = _quoted_text(txn, span)
+            runs = None if text is None else breed_remainder(text, attributed[1], attributed[0])
+            if text is None or runs is None:
+                return ()
+            parts += [span.model_copy(update={
+                "byte_start": span.byte_start + len(text[:start].encode("utf-8")),
+                "byte_end": span.byte_start + len(text[:end].encode("utf-8"))})
+                for start, end in runs]
+        if parts and all(read.p_span(part) for part in parts):
+            groups.append(tuple(dict.fromkeys(parts)))
+    return tuple(dict.fromkeys(groups))[:MAX_SUPPORT_GROUPS]
+
+
+def _breed_group(txn: TxnRows, snapshot: MemorySnapshotV2,
+                 attributed: tuple[DetailRequest, list[str]], reworded: str,
+                 group: Sequence[QuoteSpanV1]) -> bool:
+    """Whether a support group is a group of the head's own cut to the runs its quotes keep
+    around a breed (`_breed_groups`), or a part saying the user has the thing (``"my"`` of
+    "Biscuit is my corgi", `existence_leads`): what the head said, less the breed."""
+    keys = frozenset((span.evidence_id, span.byte_start, span.byte_end) for span in group)
+    for quote in snapshot.quote_spans:
+        text = _quoted_text(txn, quote)
+        if text is None or not text.isascii():
+            return False
+    for index_group in snapshot.support_groups:
+        cut: set[tuple[str, int, int]] = set()
+        for index in index_group:
+            quote = snapshot.quote_spans[index]
+            text = _quoted_text(txn, quote) or ""
+            runs = breed_remainder(text, attributed[1], attributed[0]) or []
+            cut |= {(quote.evidence_id, quote.byte_start + len(text[:start].encode("utf-8")),
+                     quote.byte_start + len(text[:end].encode("utf-8"))) for start, end in runs}
+        if cut and keys == frozenset(cut):
+            return True
+    leads = {(quote.evidence_id, quote.byte_start + len(text[:start].encode("utf-8")),
+              quote.byte_start + len(text[:end].encode("utf-8")))
+             for quote in snapshot.quote_spans
+             if (text := _quoted_text(txn, quote)) is not None
+             for start, end in existence_leads(text, reworded, attributed[1],
+                                               attributed[0]) or ()}
+    return bool(keys) and keys <= leads
 
 
 def _overlaps_any(span: QuoteSpanV1, spans: Sequence[QuoteSpanV1]) -> bool:

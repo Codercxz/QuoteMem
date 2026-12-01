@@ -101,7 +101,7 @@ export function open(env = process.env) {
   settings.recallTimeoutMs = Math.min(settings.recallTimeoutMs, MAX_RECALL_WAIT_MS);
   // idleWait: a chat's last turns are saved once it has been idle for
   // QUOTEMEM_IDLE_FLUSH_MS, by a background flusher that waits (armIdle).
-  const memory = new HookMemory({ settings, log, host: HOST, label: 'Claude Code plugin', env: hostEnv, idleWait: true });
+  const memory = new HookMemory({ settings, log, host: HOST, label: 'Claude Code plugin', env: hostEnv, idleWait: true, listFolder: true });
   return { settings, log, memory };
 }
 

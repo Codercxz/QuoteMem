@@ -170,6 +170,12 @@ Routes:
 | `POST /agent/admin/repair` | Inspect, resume or skip a quarantined user |
 | `GET /health` | 200 once the store is open and accepts traffic, 503 before |
 
+- A successful `/memory/search` answer carries the header
+  `x-quotemem-forgets`: `none` when the user has no forget on record, `some`
+  when they have one, of any age and made in any way. In the agent Add mode,
+  a forget the service prepared a plan for counts, even if it is never
+  confirmed. The header is left out when the store cannot say. The plugins add the user's
+  recent messages, which the service cannot search yet, only on `none`.
 - The bodies of three read routes:
   - history: `{"schema_version": 3, "user_id", "memory_id"}`;
   - provenance:

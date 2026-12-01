@@ -128,7 +128,14 @@ function setup(server, env = {}) {
   };
   const queue = new DiskQueue({ stateDir, url: server.url, userId: base.QUOTEMEM_USER_ID, token: base.QUOTEMEM_TOKEN, authMode: 'bearer' }, quiet);
   const log = () => { try { return fs.readFileSync(path.join(stateDir, 'quotemem.log'), 'utf8'); } catch { return ''; } };
-  return { stateDir, env: base, call, turn, queue, log, lock: () => readJson(queue.idleLockFile) };
+  // Every owner record the test saw in the idle lock, by pid (exited reads it).
+  const owners = new Map();
+  const lock = () => {
+    const record = readJson(queue.idleLockFile);
+    if (Number.isInteger(record?.pid)) owners.set(record.pid, record);
+    return record;
+  };
+  return { stateDir, env: base, call, turn, queue, log, lock, owners };
 }
 
 function idleLocks(stateDir) {
@@ -144,9 +151,12 @@ const exits = (log) => log.split('\n').filter((line) => line.includes('flusher e
 // The flusher that waited is gone and left no lock. Without its pid: the
 // lock is gone and `count` flushers wrote their last log line (it comes
 // after the lock is released). With it: that flusher wrote its last line,
-// or no process has the pid (on Windows a later process may have taken it).
+// or the process its lock named is gone (as the locks tell it: a later
+// process that Windows gave the pid to is not it).
 async function exited(hooks, pid, count = 1) {
-  const gone = () => (pid ? exits(hooks.log()).some((line) => line.includes(` pid=${pid} `)) || !alive(pid) : exits(hooks.log()).length >= count);
+  const owner = pid ? hooks.owners.get(pid) : null;
+  const ownerEnded = () => (owner ? core.ownerGone(owner, pid, 0, { quietMs: 0 }) : !alive(pid));
+  const gone = () => (pid ? exits(hooks.log()).some((line) => line.includes(` pid=${pid} `)) || ownerEnded() : exits(hooks.log()).length >= count);
   await waitFor(() => !fs.existsSync(hooks.queue.idleLockFile) && gone(), 8000 * SLOW, 'the waiting flusher to exit');
 }
 

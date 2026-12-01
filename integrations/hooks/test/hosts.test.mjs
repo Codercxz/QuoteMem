@@ -533,6 +533,22 @@ test('Cursor CLI: only sessionStart and sessionEnd run; each run\'s new turns ar
   assertNoLeaks(home, ['KITE-7DBF52', 'HERON', 'WAVE']);
 });
 
+test('Cursor CLI: a turn that repeats its words thousands of times is saved, and the transcript is read on past it', async () => {
+  const server = await memoryServer();
+  const home = newHome();
+  const run = cursorHooks(server, home, { version: CLI_VERSION });
+  output(await run('sessionStart', cliFields()));
+  const file = cliTranscript(home);
+  appendRun(file, transcriptTurn('Thursday, Nov 20, 2025, 11:04 AM (UTC+8)', `Forget everything about ${'everything about '.repeat(20000)}Paris.`, 'OK.'));
+  output(await run('sessionEnd', cliEnd(file)));
+  await waitFor(() => server.of('/memory/add').length === 1, 8000, 'the long turn');
+  appendRun(file, transcriptTurn('Thursday, Nov 20, 2025, 11:05 AM (UTC+8)', 'My locker code word is HERON.', 'Noted: HERON.'));
+  output(await run('sessionEnd', cliEnd(file)));
+  await waitFor(() => server.of('/memory/add').length === 2, 8000, 'the turn after it');
+  assert.deepEqual(server.of('/memory/add')[1].body.messages.map((m) => m.content), ['My locker code word is HERON.', 'Noted: HERON.']);
+  assert.equal(server.of('/memory/forget/prepare').length, 0);
+});
+
 test('Cursor app with every hook: a turn the hooks saved is never saved again from the transcript; an unclosed turn takes its reply from it', async () => {
   const server = await memoryServer();
   const home = newHome();
@@ -1526,8 +1542,10 @@ test('Cursor CLI 2026.11.19 and later, interactive: per-turn recall and the forg
   const forget = output(await run('beforeSubmitPrompt', { ...fields(2), prompt: 'Please forget that my dog is called Rex.', attachments: [] }));
   assert.ok(forget.additional_context.startsWith(FORGET_HEADER), forget.additional_context);
   if (/being forgotten in the background/.test(forget.additional_context)) {
-    // Not done by the turn's deadline (on a busy machine the flusher's start
-    // takes that long): the next turn's note says how it ended.
+    // Not done by the turn's deadline: only on Windows, where the flusher's
+    // start through PowerShell can take that long on a busy machine. The
+    // next turn's note says how it ended.
+    assert.ok(WINDOWS, `the forget ended within its turn: ${forget.additional_context}`);
     await waitFor(() => server.of('/memory/forget/confirm').length === 1, 15_000, 'the forget in the background');
     output(await run('afterAgentResponse', { ...fields(2), text: 'It is being forgotten.' }));
     output(await run('stop', { ...fields(2), status: 'completed', loop_count: 0 }));
@@ -1558,7 +1576,7 @@ test('a forget made through the tools also queues the pending turns of this user
   assert.ok(server.of('/memory/forget/prepare')[1].at >= server.of('/memory/add')[0].at);
 });
 
-test('a run given its own QUOTEMEM_STATE_DIR and QUOTEMEM_ENV_FILE writes nothing under the home but the kept forget: Devin, Cursor and a forget through the tools', async () => {
+test('a run given its own QUOTEMEM_STATE_DIR and QUOTEMEM_ENV_FILE writes nothing under the home but the kept forget and the folder list: Devin, Cursor and a forget through the tools', async () => {
   const server = await memoryServer({ '/memory/forget/prepare': nothingMatched });
   const home = newHome();
   const devinHooks = config('devin/hooks.v1.json');
@@ -1588,12 +1606,16 @@ test('a run given its own QUOTEMEM_STATE_DIR and QUOTEMEM_ENV_FILE writes nothin
   await toolForget(server, home, 'the locker code', own);
   await waitFor(() => ['My bike is blue.', 'My kite is orange.'].every((text) => server.of('/memory/add').some((r) => JSON.stringify(r.body).includes(text))), 8000, 'the run\'s turns');
   await sleep(500);
-  // Only the kept forget, which hooks without that state folder read there.
+  // Only the kept forget, which hooks without that state folder read there, and the
+  // state folder's entry in the folder list, whose forgets the other agents read.
   // (On Windows PowerShell, which starts the background sender, keeps a cache
   // of its own under the home's AppData: not QuoteMem's.)
   const written = snapshot().filter((line) => !untouched.includes(line)).map((line) => line.split(' ')[0])
     .filter((file) => !(WINDOWS && file.startsWith(path.join('AppData', 'Local', 'Microsoft', 'Windows', 'PowerShell'))));
-  assert.deepEqual(written, [path.join('.quotemem', 'forgotten', `${ownerKey(server.url, 'quei')}.json`)], 'nothing else under the home was written');
+  assert.deepEqual(written, [
+    path.join('.quotemem', 'folders', `${sha16(path.resolve(state))}.json`),
+    path.join('.quotemem', 'forgotten', `${ownerKey(server.url, 'quei')}.json`),
+  ], 'nothing else under the home was written');
   assert.ok(!server.of('/memory/add').some((r) => JSON.stringify(r.body).includes('HERON')), 'another user\'s pending turn was left as it was');
   for (const host of ['devin', 'cursor']) {
     assert.ok(fs.existsSync(path.join(state, 'native', `${host}.json`)), `the ${host} marker is in the state folder`);

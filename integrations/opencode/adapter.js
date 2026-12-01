@@ -188,7 +188,9 @@ export class OpenCodeMemory {
     this.log = log;
     this.env = env;
     this.runtime = runtime;
-    this.memory = new HookMemory({ settings, log, host: HOST, label: LABEL, env });
+    this.memory = new HookMemory({
+      settings, log, host: HOST, label: LABEL, env, listFolder: true,
+    });
     // HookMemory starts its flusher with this process's execPath; route it
     // through the runtime chosen here.
     this.memory.flush = () => this.flush();

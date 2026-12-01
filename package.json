@@ -1,6 +1,6 @@
 {
   "name": "quotemem",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "mcpName": "io.github.edsml-jz2321/quotemem",
   "description": "Auditable long-term memory for agents: every memory keeps its exact source quote, updates are versioned, and forgetting is confirmed.",
   "main": "integrations/dsh/index.cjs",
@@ -72,7 +72,7 @@
     "NOTICE"
   ],
   "scripts": {
-    "test": "node integrations/check_package.mjs && node --test",
+    "test": "node integrations/check_package.mjs && node integrations/run_tests.mjs",
     "check": "node integrations/check_package.mjs --pack --install",
     "prepublishOnly": "node -e \"console.error('quotemem is published only by .github/workflows/release.yml (npm publish ./<tarball>) after a v* tag; refusing npm publish from a checkout.');process.exit(1)\""
   },

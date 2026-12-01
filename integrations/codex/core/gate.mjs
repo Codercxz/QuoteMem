@@ -35,7 +35,9 @@ export function sentences(text) {
   for (const match of t.matchAll(BOUNDARY)) {
     const end = match.index + match[0].length;
     if (match[0] === '.') {
-      const word = /(\S+)$/.exec(t.slice(start, match.index))?.[1] ?? '';
+      // The word before the period; titles and abbreviations are short, so
+      // the last 40 characters tell, however long the sentence has grown.
+      const word = /(\S+)$/.exec(t.slice(Math.max(start, match.index - 40), match.index))?.[1] ?? '';
       const bare = word.replace(/^[("'“‘]+/, '').toLowerCase();
       const next = /^\s*(\S)/u.exec(t.slice(end))?.[1] ?? '';
       if (TITLES.has(bare) || /^\p{Lu}$/u.test(word)) continue;

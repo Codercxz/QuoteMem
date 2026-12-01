@@ -1,18 +1,26 @@
 // Cross-process file locks and atomic file writes.
 //
 // A lock is a file created with O_EXCL that records its owner (host, boot,
-// pid) and a random nonce. A lock whose owner is gone, or that was not
+// pid and what tells that pid's process from a later one with the same pid)
+// and a random nonce. A lock whose owner is gone, or that was not
 // refreshed within `staleMs`, is broken by renaming it aside; a release
 // removes the file only while it still carries the owner's nonce.
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { ownerGone, ownerRecord } from './proc.mjs';
+import { ownerGone, ownerRecord, processIdentity } from './proc.mjs';
 
 // A lock file still empty or half written this long after its creation was
 // left by a process that died between create and write.
 const PARTIAL_STALE_MS = 5000;
+// On Windows the owner's start time is read (a PowerShell start, see
+// ownerGone) only for a lock its live pid has not written for this part of
+// its stale time: a live owner of a long lock refreshes it more often. A
+// lock with no stale time (and a breaker's guard) waits QUIET_MS.
+const QUIET_PART = 3;
+const QUIET_MS = 20_000;
+const quietFor = (staleMs) => (staleMs > 0 ? staleMs / QUIET_PART : QUIET_MS);
 
 // On Windows a file that another process has open, or that was just removed
 // while another process still reads it (it is "pending delete" until then),
@@ -208,7 +216,7 @@ function lockState(file, staleMs, ignoreHost = false) {
   const data = readJson(file);
   const age = Date.now() - stat.mtimeMs;
   if (!data || !Number.isInteger(data.pid)) return { exists: true, data, stale: age > PARTIAL_STALE_MS };
-  const stale = ownerGone(data, data.pid, stat.mtimeMs, { ignoreHost }) || (staleMs > 0 && age > staleMs);
+  const stale = ownerGone(data, data.pid, stat.mtimeMs, { ignoreHost, quietMs: quietFor(staleMs) }) || (staleMs > 0 && age > staleMs);
   return { exists: true, data, stale };
 }
 
@@ -300,7 +308,8 @@ function dropGuard(guard, ignoreHost) {
  * record names no longer runs, or, with no record yet (it died between the
  * create and the write), the file is still empty or unreadable
  * PARTIAL_STALE_MS after it was made. A live process's guard is never
- * ownerless, however old.
+ * ownerless, however old (a later process that got its pid is not it: see
+ * ownerGone).
  */
 function ownerless(file, ignoreHost) {
   let stat;
@@ -310,7 +319,7 @@ function ownerless(file, ignoreHost) {
     return false; // gone meanwhile
   }
   const data = readJson(file);
-  if (data && Number.isInteger(data.pid)) return ownerGone(data, data.pid, stat.mtimeMs, { ignoreHost });
+  if (data && Number.isInteger(data.pid)) return ownerGone(data, data.pid, stat.mtimeMs, { ignoreHost, quietMs: PARTIAL_STALE_MS });
   return Date.now() - stat.mtimeMs > PARTIAL_STALE_MS;
 }
 
@@ -372,14 +381,18 @@ export function touchLock(handle) {
 
 /**
  * Hand a held lock to another process (`pid`, one this process started): the
- * lock then lives as long as that process does. Its holder takes it over
- * with adoptLock. False when it is no longer ours.
+ * lock then lives as long as that process does (its pid and that pid's
+ * identity). Its holder takes it over with adoptLock. False when it is no
+ * longer ours.
  */
 export function handLock(handle, pid) {
   const data = readJson(handle.file);
   if (!data || data.nonce !== handle.nonce || !Number.isInteger(pid)) return false;
   try {
-    writeFileAtomic(handle.file, JSON.stringify({ ...data, pid }));
+    const record = { ...data, pid };
+    delete record.since;
+    delete record.ticks;
+    writeFileAtomic(handle.file, JSON.stringify({ ...record, ...processIdentity(pid) }));
     return true;
   } catch {
     return false;

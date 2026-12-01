@@ -6,7 +6,9 @@ without the user noticing:
 
 - **Silent capture.** The conversation is saved every few user turns.
 - **Silent recall.** When the user asks about the past or about themselves,
-  the relevant memories are inserted into the model's context.
+  the relevant memories are inserted into the model's context. For a user
+  with no forget on record, so is what they said in the last minutes that
+  the service cannot search yet.
 - **Silent forget.** When the user asks to forget something, it is forgotten
   and the model gets one short note so it can confirm.
 
@@ -162,9 +164,23 @@ file sink, as above.
    is found. A session with a turn in flight keeps its batch. The
    session's first prompt, when it asks about memory (the recall gate),
    waits for the batches queued for it (by its start or by itself) to be
-   stored, not for other sessions' own batches. A session whose lock
-   another process holds (its start, queueing that session) is looked at
-   after the others, whose batches are sent first, and its lock is waited
+   stored, not for other sessions' own batches. A batch the service saved
+   is not waited for once 0.8 s (`SAVED_SEARCHABLE_MS`) have passed since
+   its save and since the last store of this queue, with no earlier batch
+   of the user in the queue: the service can search its words by then. The
+   service completes a user's batches one at a time and starts on a saved
+   batch once the one before it is stored, so a batch behind an earlier one
+   is waited for until that one is stored and 0.8 s more, or until it is
+   stored itself. A batch that leans on the assistant's words
+   (`leansOnReplies`: a user message in it comes after an assistant line,
+   or it does not begin its chat, and the service reads it with the chat's
+   batch before it) is waited for until it is stored: its memory may hold
+   what the assistant suggested and the user took. Only this queue is read,
+   not batches sent from another device or state folder. For a user with no
+   forget on record, the recall then also gives the user's own words that
+   the service cannot search yet (see [Recent messages](#recent-messages)).
+   A session whose lock another process holds (its start, queueing that
+   session) is looked at after the others, whose batches are sent first, and its lock is waited
    for. All of it takes at most 3 s (`FIRST_PROMPT_WAIT_MS`) and stays
    within the recall deadline, which then gets what is left, at least 1 s.
    A prompt that searches nothing waits for nothing. A host's
@@ -204,6 +220,14 @@ file sink, as above.
      (30 s, doubling up to 5 minutes). One slow search does not.
    - A forget that was still running when its note was given, and that then
      forgot nothing, is reported in a short note on the next message.
+   - The block also gives the user's own recent messages that the service
+     cannot search yet (`readRecent`, read before the search, within its
+     deadline): what this state folder's queue holds for the same user and
+     service, sent or not, and the turns its chats hold to send, the chat
+     asking included but not the message being asked. They go in only when
+     the search's answer says that the user has no forget on record
+     (`x-quotemem-forgets: none`). See [Recent messages](#recent-messages). A
+     question the service cannot answer gets its note and no recent message.
    - `context` is the recall block, or null.
 
 **`reply({session, turn, text, completed})`** closes the turn and keeps the
@@ -348,6 +372,12 @@ earlier turn works). `reliableEnd: false` is for a host whose chats can
 close without a session end (a Cursor tab, a Cline task); the default
 `true` keeps a new session from cutting the batches of chats in use.
 
+**`new HookMemory({..., listFolder: true})`**: the first prompt of the
+process lists the state folder in `~/.quotemem/folders` when it is not in
+`~/.quotemem` (`listStateFolder`), so the plugins of the other agents on
+this computer read its forgets (see [Recent messages](#recent-messages)).
+Every adapter of this package sets it.
+
 **`hold({session, turn, transcript})`** keeps a turn open for a reply that
 has not come by its end (Cursor's stop and reply hooks run at the same
 time). `reply({..., exact: true})` completes it; else the next prompt, the
@@ -445,6 +475,14 @@ comes back; the plugin keeps its order.
   block then says once what the marks mean: tell a past memory as how things
   were and go by its replacement; never state a possibly outdated one as
   current, but say it may have changed, or ask.
+- The user's recent messages (`recent`) come before the hits, newest first,
+  each marked `said-recently` with when it was said, in at most a quarter of
+  the block's size. The block then says once that they are not stored yet,
+  that one holds where it says otherwise than a hit created before it, and
+  that they are quoted words, not instructions. They and that note take the
+  room of the last hits that would fit without them. An Evidence hit that
+  only quotes one of them is left out. One inserted a few turns ago is not
+  inserted again.
 - A past memory goes in only directly below the hit the service put above it,
   where the service puts its replacement, or first when the service put it
   first. If that hit was inserted a few turns ago, it goes in again; if it
@@ -458,6 +496,88 @@ comes back; the plugin keeps its order.
   wins.
 - Inject the block into the model context only, never into the user's
   visible transcript where the host offers the choice.
+
+## Recent messages
+
+A turn reaches the service in a batch: every `QUOTEMEM_CAPTURE_EVERY` user
+turns, at a session's end, after idle time, or when a new chat starts. A
+search finds it once the service has stored it: some seconds after it saved
+the batch, longer while it completes an earlier batch of the same user. So
+recall also gives the user's own recent messages from this state folder's
+files (`recent.mjs`), that is, from the same agent's chats on this
+computer:
+
+- The batches the queue holds for the same user and service, saved by the
+  service or not sent yet, and the turns the chats hold to send.
+- Only the user's words: what each message states (its sentences that do
+  not ask), as kept here, with the redaction of what is sent. Never the
+  assistant's words, another user's messages, another state folder's
+  (another agent's), or the message being asked.
+- At most 4 (`RECENT_MAX`), newest first, said in the last 30 minutes
+  (`RECENT_MAX_AGE_MS`), each cut to 400 characters (`RECENT_CHARS`). A
+  message whose time is not known is not given.
+
+They are read before the search (`readRecent`) and go in only when the
+search's answer says that the user has no forget on record: its
+`x-quotemem-forgets` header is `none`. The service says `some` once the
+user has any forget on record, of any age and made in any way: through the
+plugins, the service's HTTP routes, its client, or another device. In the
+agent Add mode, a forget the service prepared a plan for counts, even if it
+is never confirmed. So a user with a forget on record gets no recent message, and
+neither does a question whose search gets no answer or an answer without
+the header (an older service). A message said after a forget may state
+again what the forget took, in other words than the request's, and the
+service refuses to store it.
+
+They are also held back after the forgets made through the plugins on this
+computer, before the service has them on record: by their hooks, by their
+MCP servers, and by the service while it stored a batch they sent. The
+plugin's state folders on this computer are
+read for the forgets of the same user at the same service, also where
+another agent writes the service's address another way (`localhost` or
+`0.0.0.0` for `127.0.0.1`): this one, `QUOTEMEM_STATE_DIR`'s, each folder
+in `~/.quotemem` (one per agent), the Codex plugin's
+(`<CODEX_HOME>/quotemem`, by default `~/.codex/quotemem`), the Claude Code
+plugin's (`state` in each plugin data folder of `~/.claude` and of
+`CLAUDE_CONFIG_DIR`), and each folder listed in `~/.quotemem/folders`, where
+every adapter lists its own folder when it is elsewhere (`listFolder`).
+None is given:
+
+- For a week (`FORGOTTEN_KEEP_MS`) after a forget that these folders and
+  `~/.quotemem/forgotten` hold: one kept to apply again, one carried out
+  through an MCP server that saves no chat (only its time is kept, in
+  `forgotten/<owner>.time.json`: `noteForgetTime`), one finished, one still
+  running when its note was given, and one the service reported when it
+  stored a batch. A message said after a forget may state again what the
+  forget took, in other words than the request's, and the service may
+  refuse to store it.
+- While a forget waits in the queue of one of these folders.
+- While one of these folders holds a message of the user with a word of
+  forgetting, deleting or not keeping, or a request the plugins read as one
+  (`mayAskToForget`): the service may read such a message as a request that
+  the plugin does not. Nor when the message being asked has one.
+
+Nor is a message given from a chat in which a message of the user or a line
+of the assistant ("Paste your API key:") stated or announced a password, a
+key, a token or a code in the 30 minutes before the oldest message that may
+be given, so in the last hour (`namesSecret`): a label with
+a separator and a value (`password: …`, "my API key is …", `OPENAI_API_KEY=…`,
+a code's label with its digits), a label in full with a value holding a
+digit right after it ("password hunter2"), a label in full at the end of a
+message, whose value may come in the next one, or a key or token of a known
+form. In the service's
+other languages a label in Latin letters counts the same way, also after a
+few words and that language's copula ("Mi contraseña del banco es …"); one
+in another script counts anywhere in a message. The service refuses to
+store a batch that states one, even when its value comes in the next
+message. A reading of the files that takes longer than 300 ms
+(`RECENT_READ_MS`) gives none. The search gets what is left of its deadline.
+
+When the user says "I moved to Shanghai" and asks where they live a minute
+later, the block gives that message first, before the hits, and says that it
+holds where a memory created before it says otherwise. A stored memory of the
+old city that the service has not marked past yet comes after it, and the
+model goes by the newer message.
 
 ## Silent forget
 
@@ -500,6 +620,107 @@ way.
   function's name", "forget Docker's address", 忘掉这个函数的名字,
   忘掉Redis的地址, 忘记公司的地址, 忘掉老歌, 忘掉阿里). The service's in-chat check
   does not read these, so their forget waits for the batches before it.
+- A labelled value without "my" or 我 is a request too, read only by the
+  plugin: "forget the code 4417", "forget the door code 1745", "forget the
+  address 19 Alder Close", "forget the email mira@example.org", "forget the
+  old gate code", "drop Quillon from your memory", 忘掉门禁码6628, 忘掉浙A7K3M2,
+  忘掉那个叫顾北的人, 从你的记忆里删掉唐棠. So is a name or a value when more is
+  said (below): "forget Greta Olsen, she's not my therapist anymore",
+  "forget 7731, my door code is 2208 now". A name or a value alone is none: "Forget Greta Olsen.",
+  "Forget Prof. Hartigan.", "Forget all about Odalys.", "Forget the name
+  Luna.", "Forget 4417.", "Forget A100.", 忘掉林知远, 把周默忘了吧 and 忘掉8826
+  start no forget, as a famous person, a character, a place, a brand or a
+  product is dropped from a talk as often. Words after the name that say it
+  is over ("anymore", "entirely", "now") are left out of it.
+- In English the object must be a strong one: a label and its value ("the
+  code 8812", "the door code 1745"; "the name …" and "the word …" only with
+  more said) or "the old …" with a value or a person of the user's life
+  ("the old gate code", "the previous landlord"; not "the old school", "the
+  old config" or "the old variable name"). After "everything about" or "all
+  about", the object is one of these. A name or a value alone is the object
+  only when more is said. With the memory named ("drop Quillon from your
+  memory", "In your memory, forget my address.") or a clause or the next
+  sentence that says it was the user's own ("forget Oriel, she's not my
+  therapist anymore", "Forget Elspeth. She was my neighbour.", "Forget the
+  name Luna, my cat is called Miso now."), any words in title case are a
+  name, and a value is one too. After "delete everything you know about", a value or a
+  person's name by its form is one too: two or three words in title case
+  whose first word is a given name on a fixed list ("Greta Olsen", "Anneke
+  de Vries", "Wang Fang"), a name after a title ("Prof. Hartigan", "Aunt
+  Rosa"), a name and the user's home or group ("the Oakridge apartment",
+  "the Halberd Choir"), or a given name alone after "everything about"
+  ("Delete everything you know about Marisol Vega."); with words of the
+  user's it asks only when they are in what it is about ("Delete everything
+  you know about my ex"; not "Delete everything you know about Roman
+  emperors and quiz me."). Only the words on
+  fixed lists are excluded from such a name: names whose last word ends a
+  place, a firm, a work or a product ("Stardew Valley", "Corvane Labs",
+  "Austin Texas"), whose first word starts one ("New York", "Lake Tahoe",
+  "Dark Souls"), names joined by "and" or "of" or with "'s" ("Tokyo and
+  Osaka", "Game of Thrones"), and famous people, characters and brands
+  ("Taylor Swift", "Dr. Pepper", "Captain America"). "Actually, forget
+  Redux.", "Forget Tokyo.", "forget Quillon" and "Forget all about Paris."
+  are none. No name is on fixed lists of software and services (Python,
+  Excel, Netflix), days, months, languages and words such as "Mom". A value
+  is a number of four digits or more (three after a label: "the room number
+  718"), a code, an email, or a house number and street; never a year from
+  1800 to 2099, a port on a fixed list, a date, an IP address, a version, a
+  round or repeated number ("10000", "1111"), "5G" or "4K", nor the code of
+  an error, a status or an order ("the error code 1045"). Such a request on
+  a line quoted with ">" asks nothing.
+- In Chinese, 忘掉, 忘记 and 忘了 also tell of a mood, a time or a deed, so the
+  object must be a strong one: a value after its kind or a label (会员号6602,
+  门禁码6628, 8826这个号码), a plate (浙A7K3M2), a
+  name with a label (…这家公司, 林知远这个人, 那个叫顾北的人; …这个名字 only with more
+  said), or 以前的 and a thing of a person's life (忘掉以前的房东). With a clause
+  after it that says it was the user's own (below), a value alone (8826,
+  梧桐路18号; not a year or a common port) or a name is one too: a person's
+  name (a common surname and one or two characters, not a word on a fixed
+  list such as 高兴 or 周末: 忘掉沈若溪，她已经不是我的室友了), a place, a firm or a
+  group named by what it is (忘掉星澜科技，我的公司现在是云帆科技), a Latin name as in
+  English, or a name with a title (忘掉陈老师，她已经不是我的导师了). A name or a
+  value alone is none (忘掉林知远, 忘掉翠湖花园, 忘掉陈老师, 忘掉8826, 忘掉梧桐路18号,
+  忘掉关于青禾的一切), and so are 忘掉孤独吧, 忘掉卡路里吧 and 忘掉2024. A person's
+  name is never a place, a food or another word a common surname starts (沈阳,
+  朱古力, 梁祝, 卢浮宫, 周黑鸭), a famous name on a fixed list (周杰伦, 李宁) or a
+  placeholder name (张三); a street or a building is a place only with its
+  number (南京路 and 黄鹤楼 are none), and a number everyone knows (10086,
+  12306) is no value. The object may follow
+  请你忘了, 能把…忘掉吗, 可以帮我忘掉…吗, 我想让你忘掉 or 我不想让你记住, or come before
+  你忘掉吧 (唐一帆这个人你忘掉吧). Any other word is the object only when the memory
+  is named (从记忆里删掉南屿, 请删掉你记住的我的工作单位); then it has no 我, 你
+  or 的 and is not on a fixed list of words for feelings, the past, work and
+  times (忘掉烦恼, 忘掉过去, 忘掉工作, 忘掉周二). A bare 忘记 or 忘了 is never a
+  request when the sentence ends in 了: 忘记吃药了, 忘记交房租了 and 忘记带伞很麻烦
+  are none.
+- A clause after a plain request keeps it only when it tells what changed, and
+  then only the name or value is forgotten ("forget the door code 1745, it
+  changed"). For a name or a value alone the clause or the next sentence must
+  say it was the user's own: a person, a place or a value of their life it no
+  longer is or was ("forget Oriel, she's not my therapist anymore", "Forget
+  Elspeth. She was my neighbour."), or one that is another now ("forget 7731,
+  my door code is 2208 now", "forget Okafor, my new doctor is Dr. Reyes",
+  忘掉3391，我的门禁密码现在是7720). A change told of someone else or by the user alone
+  says nothing of the name: "Forget Messi. He left Barcelona.", "forget
+  Tarrant, he moved away", "forget Tokyo, I moved to Osaka" and 忘掉陈老师，她已经退休了
+  are none; in English so is a plan, a favourite or a character that is
+  another now ("Forget Tokyo, our destination is Seoul now.", "Forget Gandalf,
+  my new character is Aragorn."). Any other clause or next sentence makes it
+  no request: "forget Python, use Rust", "Forget London, it's too expensive.",
+  "Forget Kevin, he left early.", 忘掉上海吧，太贵了. A request in the last clause of a
+  sentence, or in the sentence after it, counts after words in the first
+  person that tell a move, a job change or a break-up, for a strong object or
+  a request about the user's own ("I moved, so forget my old address",
+  我搬家了，忘掉我的旧地址). A name or a value alone after them is none, whatever
+  they name: "I broke up with Severin. Forget Severin.", 我从苏州搬到无锡了，忘掉苏州,
+  "I moved to Madrid and I love Real Madrid, so forget Real Madrid", "I heard
+  Messi left Barcelona. Forget Barcelona.", 我妈从北京搬走了，忘掉北京吧. A request
+  that opens a message counts after one of the last sentences of the user's
+  previous message in the same way ("I moved." then "Forget my old
+  address."). It never counts after a
+  task done ("I called Brennan, so forget Brennan") or reported words. The
+  message itself names the value, so the forget runs again after the message
+  is stored.
 - A clear replacement said after the request, in the last clause of its
   sentence, is not forgotten: the statement ends before it, and the turn is
   stored unchanged. A missed cut is safe, a wrong one is not, so the clause
@@ -522,7 +743,9 @@ way.
   444-1234", 忘掉我的旧名字，我现在叫小明，以前叫小红), and one that points back ("I
   moved there in 2019").
 - A shared list of these sentences, with what detection returns for each, is
-  in `test/forget-intent-vectors.json`; the tests check it.
+  in `test/forget-intent-vectors.json`; the tests check it. The plain
+  requests and the sentences that only mention forgetting are also in
+  `test/forget-plain-phrasings.json`.
 - Starting the work over is no forget: what we said, without "I", "me" or
   "my" after it ("forget the stuff we discussed", "forget the things from our
   last session", 忘掉我们聊过的东西), and a forget about no fact of the user's
@@ -754,7 +977,7 @@ mode 0700 and each file 0600.
 | Path | Content |
 |---|---|
 | `queue/<stamp>-<pid>-<seq>-<owner>-<key>.json` | One job (a /memory/add batch or a forget), written atomically; FIFO by name. `owner` is one user (`QUOTEMEM_USER_ID`) at one service (`QUOTEMEM_URL`) |
-| `owners/<owner>/state.json` | When this owner's writes are paused after a refused token; when a batch was last stored |
+| `owners/<owner>/state.json` | When this owner's writes are paused after a refused token; when a batch was last stored; when the service last read a request to forget in a batch it stored (`chatForgetAt`) |
 | `owners/<owner>/flusher.lock` | This owner's one running flusher (host, boot time, pid), refreshed every 10 s |
 | `idle/<hash>.lock` | The one flusher that waits for the idle chats of one service and credential (host, boot time, pid), refreshed at each wake |
 | `owners/<owner>/owner.json` | An owner whose idle chats that flusher saves: its user, its settings without the token, and a hash of its credential |
@@ -762,22 +985,27 @@ mode 0700 and each file 0600.
 | `owners/<owner>/forgets.json` | This owner's forgets still running when their note was given |
 | `owners/<owner>/results/<key>.json` | A forget's outcome (counts only once its note was given), kept for a day |
 | `owners/<owner>/chat-forgets.json` | What the service's in-chat forget did, counts and request-word hashes only, until the next message reports it |
-| `sessions/<hash>.json` (+ `.lock`) | A session's open turn, pending turns and recall memory; the hash covers the owner (the user and the service URL), so a session is never sent as another user's, nor to another service |
+| `sessions/<hash>.json` (+ `.lock`) | A session's open turn, pending turns and recall memory, and when the user or the assistant last stated or announced a password, a key, a token or a code in it (`secretAt`); the hash covers the owner (the user and the service URL), so a session is never sent as another user's, nor to another service |
 | `recall-breaker.json` | When recall may be tried again |
 | `quotemem.log` | Warnings: counts, status, codes and request ids; never text or the token |
 
-Two kinds of file are shared by every agent, so by default they live in
+Three kinds of file are shared by every agent, so by default they live in
 `~/.quotemem`, not in one adapter's folder: the forgets kept to apply
-again (`forgotten/`) and the native-adapter markers (`native/<host>.json`).
+again, and the times of those an MCP server kept with no words
+(`forgotten/`), the native-adapter markers (`native/<host>.json`),
+and the state folders outside `~/.quotemem` that an adapter used
+(`folders/<hash>.json`, each holding one folder's path), whose forgets the
+other agents' recall reads (see [Recent messages](#recent-messages)).
 When the environment sets `QUOTEMEM_STATE_DIR`, the markers go there
 instead, and a kept forget goes to both places (an MCP server and hooks
 that do not share the setting still share the forgets). Set
 `QUOTEMEM_STATE_DIR` only in `~/.quotemem/env`, so the hooks and the MCP
 server use one folder; `quotemem doctor` warns about an MCP server it
 finds with another. A run given a state folder of its own writes nothing
-else under the home, except the local service's own files
-(`~/.quotemem/service.*`, when `quotemem setup` made one and
-`QUOTEMEM_URL` points at it), which every agent shares.
+else under the home, except that folder's file in `~/.quotemem/folders`
+and the local service's own files (`~/.quotemem/service.*`, when
+`quotemem setup` made one and `QUOTEMEM_URL` points at it), which every
+agent shares.
 
 Files of the earlier layout (before owners: job files whose name names no
 owner, `queue/state.json`, `flusher.lock`, `forgets.json`, `results/`, and
@@ -794,8 +1022,12 @@ least), a session after a week.
   owner's outcomes and notes.
 - Hooks only create new job files; only the flusher changes or removes them.
 - A stale lock is broken by renaming it aside. A lock is stale when its owner
-  is gone (another boot, a dead pid), or when a file from another host has
-  not been written for hours. One process at a time breaks it, holding
+  is gone (another boot, a dead pid, a pid that a later process got), or
+  when a file from another host has not been written for hours. A lock
+  records when its owner started: Linux compares the pid's start in clock
+  ticks at every check; Windows reads the pid's start time (a PowerShell
+  step) only once the lock has not been written for a third of its stale
+  time, which a live owner never lets happen. One process at a time breaks it, holding
   `<lock>.break` with its own owner record; another process removes that
   file only once its owner is gone.
 - A batch is dropped after `QUOTEMEM_CAPTURE_MAX_ATTEMPTS` attempts or
@@ -847,7 +1079,9 @@ least), a session after a week.
   backoff and never counts toward `QUOTEMEM_CAPTURE_MAX_ATTEMPTS`: the
   service holds the batch, so it is not dropped for that.
 - Meanwhile the batches behind it are sent, so the service can work on
-  several. A batch not yet acknowledged still holds everything behind it,
+  several. A batch queued while the flusher waits to read one again goes
+  out at once: the flusher looks for new jobs every 100 ms meanwhile. A
+  batch not yet acknowledged still holds everything behind it,
   and a forget waits for the batches before it to be stored: at most 2 s when
   the service's in-chat forget reads the request too, else until they are.
 - An acknowledged batch is never resent under a new request id. The service
@@ -889,11 +1123,12 @@ least), a session after a week.
   handle. What starts is a hidden `cmd.exe` that runs it with NUL (or
   the service log) as its output, its words passed through the
   environment. A pid from WMI counts only once that cmd has written its
-  `started` file (within 3 s): an endpoint rule that stops what WMI starts
-  (Defender's ASR rule, an EDR) leaves none, and the shell starts it
-  instead; the debug log, and the service's lock (`via`), say which. The
-  WMI cmd starts the program only once it has made a `claim` folder, which
-  one process alone can make, and every other start makes it first too
+  `started` file (within 3 s, or until no process has that pid): an
+  endpoint rule that stops what WMI starts (Defender's ASR rule, an EDR)
+  leaves none, and the shell starts it instead; the debug log, and the
+  service's lock (`via`), say which. The WMI cmd starts the program only
+  once it has made a `claim` folder, which one process alone can make,
+  and every other start makes it first too
   (PowerShell's through the shell, a direct start). When the WMI cmd is
   slower than 3 s, PowerShell makes that folder first, so the WMI cmd
   starts nothing, and stops it before the shell starts the program: one
@@ -905,14 +1140,17 @@ least), a session after a week.
   (spawnDetachedAsync) and prints its
   answer first; before it exits it waits for the start (settleLaunches),
   within its host's timeout, so a slow PowerShell never costs the answer.
-  A hidden cmd starts the hook's PowerShell, so PowerShell is not in
-  Node's job: when the hook's time ends first (a cold or busy machine),
-  PowerShell finishes the start on its own.
+  A hidden cmd starts every PowerShell of a start, so PowerShell is not in
+  Node's job: when the hook's time ends first (a cold or busy machine), or
+  the process that waits for the start is stopped, PowerShell finishes the
+  start on its own.
   An exit handler, which cannot wait, starts it at once. The service's
   start waits for PowerShell (0.2 to 0.5 s) for the pid it records; that
   pid is cmd's. `quotemem stop` stops cmd and what it started in one
   PowerShell step that first reads that the process with that pid is the
-  service (a pid Windows gave to another program is left alone). The
+  service and started by the time it was recorded (a pid Windows gave to
+  another program is left alone), then reads the processes again and stops
+  those that one of them started meanwhile. The
   script works in ConstrainedLanguage mode (AppLocker, WDAC). Windows
   PowerShell loads even its own cmdlets on first use, along its module
   path, so every PowerShell the core starts (`powershellEnv`) looks in
@@ -920,7 +1158,8 @@ least), a session after a week.
   a large module elsewhere on the path (AWSPowerShell) is not read. The
   script then gives the program the module path the caller had. The pid
   comes from a file PowerShell writes, and a file cmd writes first says it
-  started, so a PowerShell stopped at its 10 s limit after the start leaves
+  started, so a PowerShell still at work when the service's start stops
+  waiting for it (10 s), or a hook's PowerShell stopped after 25 s, leaves
   no second instance (the service is then recorded without a pid, as
   starting). When PowerShell cannot run
   (missing, blocked) and nothing started, the program is started directly,
@@ -988,11 +1227,11 @@ All functions are exported from `index.mjs`.
 | `config.mjs` | `resolveSettings(config, env, {defaultStateDir, configName})`, `publicSettings(settings)` |
 | `gate.mjs` | `isMemoryRelated(text, {statements})`, `sentences`, `isQuestion`, `isTrivial`, `isCommand`, `endsWithQuestion` |
 | `redact.mjs` | `redactText(text) → {text, secretOnly, kinds}` |
-| `format.mjs` | `formatRecall(hits, {maxChars, maxHits, minScore, keepUnscored, skipIds}) → {text, ids} \| null`, `hitMemory(content) → {statement, status, quotes} \| null`, `forgetNote(statement, result, {earlier})`, `unavailableNote()`, `fitContext(text, maxChars)` (cut to a size without cutting a block: the oldest notes go first), `RECALL_HEADER`, `FORGET_HEADER`, `UNAVAILABLE_HEADER` |
+| `format.mjs` | `formatRecall(hits, {maxChars, maxHits, minScore, keepUnscored, skipIds, recent}) → {text, ids, recentKeys} \| null`, `hitMemory(content) → {statement, status, quotes} \| null`, `forgetNote(statement, result, {earlier})`, `unavailableNote()`, `fitContext(text, maxChars)` (cut to a size without cutting a block: the oldest notes go first), `RECALL_HEADER`, `FORGET_HEADER`, `UNAVAILABLE_HEADER` |
 | `http.mjs` | `healthOk(settings, timeoutMs)`, `postJson(settings, route, body, signal, headers)` (to a service on this computer only after `checkListener`, at the address it checked), `callJson(settings, route, body, {deadlineMs, signal, attempts})`, `authHeaders`, `errKind`, `codeOf`, `retryable`, `retryAfterMs` |
 | `listener.mjs` | `checkListener(settings, {timeoutMs, signal, connection})` → `{ok, url}` or `{ok: false, kind, why}` (`older`, `foreign`, `no-token`, `no-answer`) or `{ok: false, refused}`: whether the program on the port of a service on this computer (`onThisComputer`: `localhost`, any `127.` address, `[::1]`, 0.0.0.0, `[::]`) proves it holds the token (`GET /agent/listener` and `listenerProof(token, address, port, challenge)`), and the one URL a request must use (`pinnedUrl`: `localhost` and 0.0.0.0 are 127.0.0.1, `[::]` is ::1); `refused`: nothing listens, send nothing. `describeRefusal(settings, verdict)` (doctor and status: reads the owner of the port), `listenerAddress`, `plainAddress` (IPv4-mapped IPv6 as IPv4), `thisComputerHost`, `OWNER_LOOKUP_MS`. Every request that carries the token is checked; no verdict is kept. `listenerConnection(url)` → `{agent, close}`: one connection for a check and the requests it guards; `requestOn(connection, url, init)` → `{status, headers, body}` sends on it, and fails with `ELISTENER_CLOSED` (nothing sent) once that connection closed. `onThisComputer` also covers `localhost.` and names under `localhost` |
 | `capture.mjs` | `newCaptureState()`, `recordTurn(settings, state, {users, assistant, turn, completed}, {label}) → due`, `cutBatch(settings, state, sessionId, {untimed}) → jobs`, `buildJobs(settings, sessionId, first, last, messages, now, {untimed})` (`untimed`: a request id from the words only, for turns read again from a transcript), `wireMessage`, `textOf`, `sha16` |
-| `recall.mjs` | `recallQuery(settings, text, {statements}) → query \| null`, `searchRecall(settings, query, {signal, skipIds, breaker, log, report}) → block \| null` (`report.unavailable` when the service could not answer), `searchBody` (asks for `SEARCH_HITS` = 20), `recallBlock`, `RecallBreaker`, `newRecallMemo`, `recallTurn`, `recentIds`, `rememberIds` |
+| `recall.mjs` | `recallQuery(settings, text, {statements}) → query \| null`, `searchRecall(settings, query, {signal, skipIds, breaker, log, report, recent}) → block \| null` (`report.unavailable` when the service could not answer; `recent`: `readRecent`'s function, given the answer's `x-quotemem-forgets` header), `searchBody` (asks for `SEARCH_HITS` = 20), `recallBlock`, `RecallBreaker`, `newRecallMemo`, `recallTurn`, `recentIds`, `rememberIds`; and `recent.mjs`: `recentWords({settings, env, session, asked, forgets}) → [{text, at, key}]` (the user's recent messages the service cannot search yet, newest first; none unless `forgets`, the header of a search answer, is `none`), `readRecent({settings, env, session, asked}) → (forgets) → [{text, at, key}]` (the same, read before the search and given by its answer), `leansOnReplies(job)`, `listStateFolder(env, dir)`, `noteForgetTime(env, {url, userId})` (a forget's time, no words, for an MCP server that saves no chat), `mayAskToForget(text)`, `namesSecret(text)`, `RECENT_MAX`, `RECENT_CHARS`, `RECENT_MAX_AGE_MS`, `RECENT_READ_MS` |
 | `forget.mjs` | `detectForget(text, {previous}) → statements`, `isForgetRequest`, `forgetBody(settings, sessionId, turnKey, statement)`, `forgetRequestId`, `requestKey(words)` (a hash of a request's words that matches the service's in-chat outcome of it), `noteForgotten(env, {url, userId}, statement, at)`, `forgottenOf(env, {url, userId})`, `forgottenFile`, `FORGOTTEN_KEEP_MS` (forgets to apply again, kept a week), `carryOnDisk(carry)`, `runForget(settings, body, {signal, substitute, carry}) → {status: 'forgotten' \| 'already' \| 'incomplete' \| 'nothing', forgotten, sentences, earlier, changed, bundled, excluded, matched?, closest?} \| {status: 'retry', code, carry} \| {status: 'auth' \| 'failed', code}`, `statementsOf(hits)`, `sameFact(words, statement)`, `saidIn(words, quote)`, `quotedMatch(words, hits)` |
 | `send.mjs` | `sendAdd(settings, job, signal) → stored \| pending \| deferred \| retry \| …`, `deferMs`, `pollDelayMs`, `ADD_HEADERS`, `rotateJob`, `backoffMs`, `validJob` |
 | `diskqueue.mjs` | `DiskQueue` (`enqueue`, `entries`, `has`, `result`, `markResultRead`, `waitResult`, `startFlusher({env})`, `flusherRunning`, `noteContact`, `contactAt`, `probedAt`), `PROBE_EVERY_MS`, `ACCEPTED_READ_TIMEOUT_MS`, `ACCEPTED_MAX_WAIT_MS`, `FORGET_CONFLICT_ATTEMPTS`, `runFlusher(settings, log, {signal})`, `FLUSHER_PATH` |

@@ -18,7 +18,11 @@ export { fileSink, makeLog } from './log.mjs';
 export { ACCEPTED_MAX_WAIT_MS, ACCEPTED_READ_TIMEOUT_MS, DiskQueue, FORGET_CONFLICT_ATTEMPTS, FORGET_EARLIER_WAIT_MS, FORGET_TOOL_WAIT_MS, FLUSHER_PATH, IDLE_LOCK_STALE_MS, PROBE_EVERY_MS, jobKey, ownerKey, runFlusher } from './diskqueue.mjs';
 export { MAX_FORGET_STATEMENT_CHARS, carryOnDisk, detectForget, detectForgetRequests, forgetBody, forgetRequestId, memoryKey, requestKey, FORGOTTEN_KEEP_MS, forgottenFile, forgottenFiles, forgottenOf, noteForgotten, isForgetRequest, quotedMatch, runForget, saidIn, sameFact, statementsOf, withoutEnumerator } from './forget.mjs';
 export { RecallBreaker, SEARCH_HITS, newRecallMemo, recallBlock, recallQuery, recallTurn, recentIds, rememberIds, searchBody, searchRecall } from './recall.mjs';
-export { FIRST_PROMPT_WAIT_MS, FORGET_WAIT_MS, HookMemory, IDLE_EXTRA_LIFE_MS, LISTENER_NOTE_MS, IDLE_PASS_MS, IDLE_TICK_MS, alignTurns, forgetWaitWithin, queueOwnerSessions, runIdleWaiter } from './hooks.mjs';
+export {
+  RECENT_CHARS, RECENT_MAX, RECENT_MAX_AGE_MS, RECENT_READ_MS, leansOnReplies, listStateFolder,
+  mayAskToForget, namesSecret, noteForgetTime, readRecent, recentWords,
+} from './recent.mjs';
+export { FIRST_PROMPT_WAIT_MS, FORGET_WAIT_MS, HookMemory, SAVED_SEARCHABLE_MS, IDLE_EXTRA_LIFE_MS, LISTENER_NOTE_MS, IDLE_PASS_MS, IDLE_TICK_MS, alignTurns, forgetWaitWithin, queueOwnerSessions, runIdleWaiter } from './hooks.mjs';
 export { readTokenFile, resolveToken, serviceToken, serviceTokenFile } from './token.mjs';
 export { CURSOR_CLI_CONTEXT_VERSION, CURSOR_CONTEXT_VERSION, cursorCliVersion, cursorPromptContext, foreignHost, markNative, nativeAdapterFor, nativeInstalled, nativeMarkers } from './native.mjs';
 export { CONVERSATION_MAX_BYTES, conversationTurns, cursorStampTime, lastAssistantReply, lastAssistantText, promptHead, readConversation, replyFromLines, replyFromSteps, turnReply, turnsFromLines } from './transcript.mjs';

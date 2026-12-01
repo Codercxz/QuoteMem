@@ -120,14 +120,19 @@ export function rememberIds(memo, ids) {
   if (memo.ids.length > MAX_MEMO_IDS) memo.ids.splice(0, memo.ids.length - MAX_MEMO_IDS);
 }
 
-/** Build the recall block from a /memory/search answer's hits with the settings' limits: the first `topK` that fit. */
-export function recallBlock(settings, hits, skipIds = new Set()) {
+/**
+ * Build the recall block from a /memory/search answer's hits with the
+ * settings' limits: the first `topK` that fit, after the user's `recent`
+ * messages memory has not stored yet (recent.mjs).
+ */
+export function recallBlock(settings, hits, skipIds = new Set(), recent = []) {
   return formatRecall(hits, {
     maxChars: settings.maxInjectChars,
     maxHits: settings.topK,
     minScore: settings.recallMinScore,
     keepUnscored: settings.recall === 'gated',
     skipIds,
+    recent,
   });
 }
 
@@ -162,10 +167,15 @@ function rebuildWait(response, leftMs) {
  *   `skipIds` (recently injected), `breaker` (a RecallBreaker), `log`,
  *   `report` (an object; `report.unavailable` is set true when the service
  *   could not answer: skipped by the breaker, unreachable, too slow, or an
- *   error answer).
- * @returns {Promise<{text: string, ids: string[]} | null>} null when nothing qualifies or anything fails.
+ *   error answer), `recent` (recent.mjs readRecent's function: given the
+ *   answer's x-quotemem-forgets header, the user's messages memory has not
+ *   stored yet, which go first in the block: recallBlock).
+ * @returns {Promise<{text: string, ids: string[], recentKeys: string[]} | null>} null when
+ *   nothing qualifies or anything fails.
  */
-export async function searchRecall(settings, query, { signal, skipIds = new Set(), breaker = new RecallBreaker(), log, report = {} } = {}) {
+export async function searchRecall(settings, query, {
+  signal, skipIds = new Set(), breaker = new RecallBreaker(), log, report = {}, recent = () => [],
+} = {}) {
   if (!query) return null;
   if (breaker.open) {
     report.unavailable = true;
@@ -220,7 +230,9 @@ export async function searchRecall(settings, query, { signal, skipIds = new Set(
   }
   breaker.ok();
   report.reached = true;
-  const block = recallBlock(settings, response.data?.data, skipIds);
+  // The user's recent messages only when the answer says the user has no forget on record.
+  const said = typeof recent === 'function' ? recent(response.forgets) : [];
+  const block = recallBlock(settings, response.data?.data, skipIds, said);
   log?.debug(`recall ${block ? block.ids.length : 0} hit(s) in ${Date.now() - started} ms`);
   return block;
 }

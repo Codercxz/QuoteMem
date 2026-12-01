@@ -757,9 +757,10 @@ test('instructions next to an adapter: a forget request without a note goes thro
   }
 });
 
-test('forget through the tools next to an adapter: the statement is kept for the adapter to apply again; never without an adapter', async () => {
+test('forget through the tools next to an adapter: the statement is kept for the adapter to apply again; never without an adapter, which notes the time only', async () => {
   const server = await stubServer({ '/memory/forget/prepare': (body) => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, expires_at: null, candidates: [], decision: null, request_id: body.request_id } }) });
   const forgotten = (home) => path.join(home, '.quotemem', 'forgotten', `${ownerKey(server.url, 'qm-alice')}.json`);
+  const time = (home) => forgotten(home).replace(/\.json$/, '.time.json');
   for (const auto of ['1', '0']) {
     const home = tempDir('qm-server-forgotten-');
     const mcp = startServerIn(home, { QUOTEMEM_URL: server.url, QUOTEMEM_TOKEN: TOKEN, QUOTEMEM_USER_ID: 'qm-alice', QUOTEMEM_AUTO: auto, QUOTEMEM_AUTOSTART: '0' });
@@ -773,8 +774,14 @@ test('forget through the tools next to an adapter: the statement is kept for the
       assert.ok(Math.abs(kept[0].at - Date.now()) < 60_000);
       // Windows keeps no POSIX mode; the file sits in the user's own profile there.
       if (process.platform !== 'win32') assert.equal(fs.statSync(forgotten(home)).mode & 0o777, 0o600);
+      assert.equal(fs.existsSync(time(home)), false);
     } else {
       assert.equal(fs.existsSync(forgotten(home)), false);
+      // Only when it was: the plugins' recall on this computer gives no recent message then.
+      const noted = fs.readFileSync(time(home), 'utf8');
+      assert.ok(!/locker|hunter/.test(noted), 'no words');
+      assert.ok(Math.abs(JSON.parse(noted).at - Date.now()) < 60_000);
+      if (process.platform !== 'win32') assert.equal(fs.statSync(time(home)).mode & 0o777, 0o600);
     }
   }
   await server.close();

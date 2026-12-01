@@ -2853,6 +2853,12 @@ class Writer:
             memo.store(key, token, keys, retained, value_bytes=size)
         return image
 
+    def keeps_evidence_image(self, object_id: str) -> bool:
+        """Whether ``get_row`` reads an Evidence row from its memoized image, with no physical
+        read (``_evidence_image``)."""
+        key = ("normalized-evidence-image", self.tenant_id, object_id)
+        return self.binding_memo().lookup(key) is not MISSING
+
     def _evidence_images(self) -> Callable[[dict[str, Any]], dict[str, Any]]:
         """Return a restorer of one Evidence statement's rows; it shares ``_evidence_image``'s memo.
 

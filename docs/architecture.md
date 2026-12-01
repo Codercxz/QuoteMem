@@ -479,13 +479,43 @@ it reads each memory and sentence it would leave that names a forgotten value
 as not, or no longer, the case. For each target not marked `bundled` (a
 target that also states an unrelated fact, which goes whole), one that names
 a name, number, code or e-mail address the target states as its own in a
-contrast beside another (", not ...", "rather than ...") goes by rule. So
-does one in which a clause whose subject is the user names such a value
-after words saying it ended ("I no longer ...", "The user no longer ...",
-"moved from", "used to") or before "anymore". In a clause whose subject is
-someone or something else, such words take by rule a forgotten number, code
-or e-mail address that follows them or comes before "anymore". The model is
-asked about other contrasts.
+contrast beside another (", not ...", "rather than ...", and "and not ..."
+about the target's own subject) goes by rule. So does one in which a clause
+of the user's own names such a value after words saying it ended ("I no
+longer ...", "The user no longer ...", "moved from", "used to") or before
+"anymore" or "any longer": its subject is the user, beside any target, or
+the one of the user's the target is about, named by the same words and
+saying what the target says of it ("My brother no longer works ..." or "The
+book club ..." for a target about the user's brother's job or book club,
+"Mom ..." for one about the user's mother). Other shapes go by rule more
+narrowly: the value the user's previous or former one is named as ("My
+former employer was ..."), the words before ones saying a value is no longer
+the user's ("... is no longer my dentist"), a clause opening with
+"Previously," whose subject is the user only beside a target about the
+user's own doing and saying what it says, a change of the user's own thing
+("I changed my PIN from ..."), and a move right after "moved out of" or
+"relocated from" that names the value itself. A place, day or month the
+target holds at counts only in a clause that says what the target says of
+its subject (moving away from the place itself says where its subject
+lived); a year counts as any other number does. In a clause whose subject
+is someone or something else, the first such words take by rule a forgotten
+number, code or e-mail address that follows them or comes before "anymore".
+Words saying a value no longer holds take by rule a forgotten number, code
+or e-mail address before them as the user's thing the target names, when
+every word before it and between it and them that names a thing names one
+the target names ("so 1745 is no
+longer valid", "My old PIN, 5521, no longer works", never "Bus 305 was
+cancelled", "My old library card 4402 has expired" beside a target about a
+door code, or "My sister's locker 305 was replaced"); in Chinese, the two
+characters before the number are in the target, or an old mark alone comes
+before it. They take a name only when they say it is no longer the user's.
+The model is asked about other contrasts, about leavings of a named place in the user's own
+clauses (none for a time of day or an errand), about other names such words
+show, and about the memories and sentences that name a value of a forgotten
+memory or sentence as ended, but for a number, code or e-mail address of
+another thing alone. When nothing is read as stating a request that names a
+name, code or e-mail address alone, and a memory names it as ended or not
+the case, the model reads the memories that show it, past ones too.
 One that the rule or the model takes goes too: a memory is
 reworded without the words naming the old value (", not 14 Oak Street", "no
 longer attends Qiming Kindergarten and"), or forgotten with it, and a quote
@@ -524,9 +554,17 @@ changes (`affected`: reworded, unreadable or forgotten), and the notice
   forgot that is not marked `bundled`, or of an older memory it removed or
   hid that shares a value with what it took, as not, or no longer, the case,
   as the prepare's rule above reads it;
-  or the value a rewording left out
+  the value a rewording left out
   is still shown by a current memory, or by a readable part of a message the
-  plan withholds from or the reworded memory quotes.
+  plan withholds from or the reworded memory quotes; or a version of a memory
+  that History shows, or a sentence of any saved message that Search
+  delivers, still shows a value the request's words name of what the forget
+  took, or a code or e-mail address of what it took, as written or in one
+  of the other forms [Forgetting](forgetting.md) lists for it; or, for a
+  request that states a fact of the user's own, a memory
+  the confirm hid still shows a name the request gives, or a text states
+  the fact of the user again with the request's verb and that name
+  ([Forgetting](forgetting.md) lists the values).
 
 Each forgotten target's outcome in the confirm answer carries a receipt. Its
 `counts` include `tombstones_written` and `evidence_spans_withheld`. Its

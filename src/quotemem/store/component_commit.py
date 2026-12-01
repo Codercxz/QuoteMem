@@ -82,7 +82,6 @@ from quotemem.core.entities import (
     ReasonCode,
 )
 from quotemem.core.errors import QuoteMemError
-from quotemem.core.forget_match import named_ties
 from quotemem.core.forgotten_names import (
     ForgottenName,
     forgotten_names,
@@ -91,7 +90,14 @@ from quotemem.core.forgotten_names import (
     touching,
 )
 from quotemem.core.identity import IntegrityDigest, integrity_digest, new_ulid
-from quotemem.core.replaced_names import supports, supports_cut, tie_span, unnamed
+from quotemem.core.replaced_names import (
+    shows_whom,
+    supports,
+    supports_cut,
+    tie_span,
+    unnamed,
+    whom,
+)
 from quotemem.core.resolution import (
     MemberResolutionV1,
     MemoryRefV1,
@@ -107,6 +113,7 @@ from quotemem.core.statement import (
     MAX_SUPPORT_GROUPS,
     name_norm,
     statement_digest,
+    token_contained,
 )
 from quotemem.ingestion.reentry import ReentryTouchV1
 from quotemem.store.commit_fence import (
@@ -224,6 +231,8 @@ class ComponentMemberV1:
             (``judge_structure.explicit_correction``); its ``supersedes`` links record it.
         repairs: The descriptor rewordings its write commits with it: heads
             its correction outdated, whose replaced value the commit rewords.
+        renamed: The ``(entity, old name)`` pairs a name correction of the ``agent``
+            release replaces, as its plan read them (``ingestion/descriptor_repair``).
     """
 
     position: PositionV1
@@ -239,6 +248,7 @@ class ComponentMemberV1:
     spans: tuple[QuoteSpanV1, ...] = ()
     followers: tuple[FollowerV1, ...] = ()
     repairs: tuple[HeadRepairV1, ...] = ()
+    renamed: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         """Bind the member's parts to one position."""
@@ -777,11 +787,25 @@ def _repair_heads(build: _Build, member: ComponentMemberV1,
     revision rule is not written: the head keeps its links alone, and a rewording never
     fails its correction's commit. A contradicted head keeps the correction's
     ``contradicts`` link as the judge recorded it.
+
+    A name change's rewording of the ``agent`` release (``replaced``, the old name) keeps
+    only the naming annotations whose name the new wording shows, and is written on the
+    head's quotes cut around the old name (`_unnamed_groups`, as a sibling requote): "Priya
+    is moving to the design team." quotes "is moving to the design team." and the
+    correction's "my coworker" for "The user's coworker is moving to the design team.".
+    A wording that states the renamed entity's possessive description (``description``)
+    is written only on such quotes, which show its person or animal word (read from the
+    description, not from other tie words of the statement: "The user's older sister gave
+    birth to a daughter."); when no cut holds what it claims, the head is not reworded.
+    Any other wording without a cut keeps the head's quotes.
     """
     if not member.repairs or member.judge_result_ref is None:
         return
     txn = build.txn
     found = build.findings[member.position.position_key]
+    told = [(span, text) for span in correction.quote_spans
+            if (text := _quoted(txn, span)) is not None]
+    given = [entry.name for entry in correction.naming if entry.name_kind != "former"]
     for repair in member.repairs:
         if repair.memory_id in found.discard or repair.memory_id in build.changed:
             continue
@@ -794,6 +818,10 @@ def _repair_heads(build: _Build, member: ComponentMemberV1,
         base = MemorySnapshotV2.model_validate(head["snapshot"])
         if base.erased or base.statement_digest != repair.statement_digest:
             continue
+        naming = base.model_dump(mode="json")["naming"]
+        if repair.replaced is not None:
+            naming = [entry for entry in naming
+                      if token_contained(str(entry["name"]), repair.statement)]
         try:
             snapshot = MemorySnapshotV2.model_validate({
                 **base.model_dump(mode="json"),
@@ -804,7 +832,17 @@ def _repair_heads(build: _Build, member: ComponentMemberV1,
                 "embedding_input_digest": repair.embedding_input_digest,
                 "pipeline_version": correction.pipeline_version,
                 "verdict_ref": member.judge_result_ref,
+                "naming": naming,
             })
+            if repair.replaced is not None:
+                groups = _unnamed_groups(txn, snapshot, repair.replaced, told, given,
+                                         about=repair.description)
+                if groups is None and repair.description is not None:
+                    continue
+                if groups is not None:
+                    snapshot = _regrouped(txn, snapshot, groups, [
+                        keyword for keyword in snapshot.keywords
+                        if not occurrences(repair.replaced, keyword)])
         except ValidationError:
             # Nothing is written yet: the head keeps its link alone (the docstring).
             continue
@@ -845,24 +883,29 @@ def _unname_siblings(build: _Build, member: ComponentMemberV1) -> None:
     wrote, other than the corrected one, is requoted too when its new statement no longer
     shows the old name ("The user's dog Rex loves the park." corrected to "The user's dog
     loves the park." still quoting "My dog Rex loves the park."): its requote is a version
-    after the one this component wrote. A memory stating the old name, one not readable, and
-    an old name another entity bears are left as they are. Like a head repair, the requote
-    of a memory the component did not write changes no fact, so it is no target change for
-    the round's later components.
+    after the one this component wrote. A memory stating the old name and one not readable
+    are left as they are. When another entity bears the old name too, only the memories
+    about the renamed one and none of the others are requoted, and none is linked. The
+    memories are those about the renamed entity and those the correction's rewordings wrote;
+    the replaced names also include the member's ``renamed``, so a correction the review
+    settled without a target requotes them too. Like a head repair,
+    the requote of a memory the component did not write changes no fact, so it is no target
+    change for the round's later components.
 
     A memory told in another message than the old name's tie ("Rex and I went hiking.")
     takes the tie from the correction's own quote ("my dog" of "my dog is called Rocky, not
-    Rex"). A readable memory still showing the old name after this (its statement states
-    it, or no requote holds what it claims) gets a ``contradicts`` link from the corrected
-    head, without ``correction_requested``: Search reads a state memory as possibly
-    outdated. A support group such a memory has that quotes the new name is dropped first
+    Rex"). A readable memory about the renamed entity still showing the old name after this
+    (its statement states it, or no requote holds what it claims) gets a ``contradicts`` link
+    from the corrected head, without ``correction_requested``: Search reads a state memory as
+    possibly outdated. A memory the rewordings wrote that is not about the entity gets none.
+    A support group such a memory has that quotes the new name is dropped first
     (`_without_given`), and a later merge of one into it is refused (`_unrenamed`), so no
     memory quotes both names."""
     write = member.resolution.write
     key = member.position.position_key
     final = build.final.get(key)
-    if write is None or write.reason != "correction" or key in build.refused or (
-            final is None or final.memory_id is None):
+    if write is None or (write.reason != "correction" and not member.renamed) or (
+            key in build.refused or final is None or final.memory_id is None):
         return
     txn = build.txn
     item = txn.get("item", final.memory_id)
@@ -875,12 +918,13 @@ def _unname_siblings(build: _Build, member: ComponentMemberV1) -> None:
             if (text := _quoted(txn, span)) is not None]
     linked = {str(link["target_key"]) for link in txn.links_of(str(head["object_id"]))
               if link["link_type"] == "contradicts"}
-    for entity_id, name in _replaced(txn, head):
-        if _bearers(txn, name_norm(name)) - {entity_id}:
-            continue
+    reworded = {repair.memory_id for repair in member.repairs}
+    for entity_id, name in sorted(set(_replaced(txn, head)) | set(member.renamed)):
+        others = _bearers(txn, name_norm(name)) - {entity_id}
         given = [entry.name for entry in corrected.naming
                  if entry.entity_id == entity_id and entry.name_kind != "former"]
-        for memory_id in _about(txn, entity_id):
+        about = set(_about(txn, entity_id))
+        for memory_id in sorted(about | reworded):
             if memory_id == final.memory_id:
                 continue
             sibling = txn.get("item", memory_id)
@@ -890,12 +934,13 @@ def _unname_siblings(build: _Build, member: ComponentMemberV1) -> None:
             if version is None:
                 continue
             snapshot = MemorySnapshotV2.model_validate(version["snapshot"])
-            if snapshot.erased or not read.p_ver(snapshot):
+            if snapshot.erased or not read.p_ver(snapshot) or others & set(snapshot.anchors):
                 continue
             groups = None if occurrences(name, snapshot.statement) else _unnamed_groups(
                 txn, snapshot, name, told, given)
             if groups is None:
-                if memory_id not in linked and _shows(txn, snapshot, name):
+                if (memory_id in about and not others and memory_id not in linked
+                        and _shows(txn, snapshot, name)):
                     # No requote hides the old name: the correction questions the memory,
                     # which reads as possibly outdated, as a contradiction does.
                     _without_given(build, memory_id, version, snapshot, given)
@@ -916,17 +961,18 @@ def _unname_siblings(build: _Build, member: ComponentMemberV1) -> None:
                        policy_release_ref=build.policy_release_ref, keywords=keywords)
 
 
-def _requote_written(txn: TxnRows, version: Row, snapshot: MemorySnapshotV2,
-                     groups: Sequence[Sequence[QuoteSpanV1]], keywords: Sequence[str]) -> None:
-    """A revision this transaction wrote, written again on ``groups`` and ``keywords``, as
-    ``entity_ops.requote_on`` builds a requote's snapshot: the same id, version and links."""
+def _regrouped(txn: TxnRows, snapshot: MemorySnapshotV2,
+               groups: Sequence[Sequence[QuoteSpanV1]],
+               keywords: Sequence[str]) -> MemorySnapshotV2:
+    """A snapshot on ``groups`` and ``keywords``, as ``entity_ops.requote_on`` builds a
+    requote's: its spans in order, each group by their places."""
 
     def key(span: QuoteSpanV1) -> tuple[str, int, int]:
         return span.evidence_id, span.byte_start, span.byte_end
 
     spans = sorted({key(span): span for group in groups for span in group}.values(), key=key)
     position = {key(span): index for index, span in enumerate(spans)}
-    requoted = MemorySnapshotV2.model_validate({
+    return MemorySnapshotV2.model_validate({
         **snapshot.model_dump(mode="json"),
         "quote_spans": [span.model_dump(mode="json") for span in spans],
         "support_groups": [list(group) for group in sorted({
@@ -934,6 +980,13 @@ def _requote_written(txn: TxnRows, version: Row, snapshot: MemorySnapshotV2,
         "keywords": list(keywords),
         "last_confirmed_at": confirmed_at(txn, (span.evidence_id for span in spans)),
     })
+
+
+def _requote_written(txn: TxnRows, version: Row, snapshot: MemorySnapshotV2,
+                     groups: Sequence[Sequence[QuoteSpanV1]], keywords: Sequence[str]) -> None:
+    """A revision this transaction wrote, written again on ``groups`` and ``keywords``, as
+    ``entity_ops.requote_on`` builds a requote's snapshot: the same id, version and links."""
+    requoted = _regrouped(txn, snapshot, groups, keywords)
     image = requoted.model_dump(mode="json")
     txn.put("revision", {
         **version, "snapshot": image, "content_hash": str(integrity_digest(requoted)),
@@ -971,17 +1024,21 @@ def _bearers(txn: TxnRows, norm: str) -> set[str]:
 
 def _unnamed_groups(txn: TxnRows, snapshot: MemorySnapshotV2, name: str,
                     told: Sequence[tuple[QuoteSpanV1, str]] = (),
-                    given: Sequence[str] = ()) -> list[list[QuoteSpanV1]] | None:
+                    given: Sequence[str] = (),
+                    about: str | None = None) -> list[list[QuoteSpanV1]] | None:
     """A memory's support groups quoting no form of an old name (`replaced_names.unnamed`),
     or None when none of its quotes shows the name, a group would be left empty, the
     spans exceed their bound, or the pieces no longer hold what the statement claims
     (`supports`, `supports_cut`). A group whose pieces no longer show whom the statement
     is about ("Kiwi is five years old." cut to "is five years old.") also quotes the
     phrase of the same message showing it (`tie_span`: "My parrot"), or else the one of the
-    correction's quotes ``told`` that shows no name ``given``."""
+    correction's quotes ``told`` that shows no name ``given``. With ``about`` (a possessive
+    description the statement states for whom it is about), whom it is about is read from
+    that description alone."""
     groups: list[list[QuoteSpanV1]] = []
     changed = False
-    ties = named_ties(snapshot.statement)
+    subject = about or snapshot.statement
+    ties = whom(subject)
     for group in snapshot.support_groups:
         pieces: list[QuoteSpanV1] = []
         row: Row | None = None
@@ -996,16 +1053,16 @@ def _unnamed_groups(txn: TxnRows, snapshot: MemorySnapshotV2, name: str,
             changed = changed or found != [span]
             pieces.extend(found)
         shown = " ".join(text for span in pieces if (text := _quoted(txn, span)) is not None)
-        if ties and row is not None and not ties <= named_ties(shown):
+        if ties and row is not None and not shows_whom(subject, shown):
             text, first = str(row["text"]), int(row["byte_start"])
-            phrase = tie_span(snapshot.statement, text, name)
+            phrase = tie_span(subject, text, name)
             if phrase is not None:
                 pieces.insert(0, QuoteSpanV1(
                     evidence_id=snapshot.quote_spans[group[-1]].evidence_id,
                     byte_start=first + len(text[:phrase[0]].encode("utf-8")),
                     byte_end=first + len(text[:phrase[1]].encode("utf-8"))))
             else:
-                pieces.extend(_told_tie(snapshot.statement, told, name, given))
+                pieces.extend(_told_tie(subject, told, name, given))
         groups.append(sorted({(span.evidence_id, span.byte_start, span.byte_end): span
                               for span in pieces}.values(),
                              key=lambda span: (span.evidence_id, span.byte_start)))
@@ -1018,7 +1075,7 @@ def _unnamed_groups(txn: TxnRows, snapshot: MemorySnapshotV2, name: str,
               if (text := _quoted(txn, span)) is not None]
     before = [text for span in snapshot.quote_spans if (text := _quoted(txn, span)) is not None]
     return groups if supports(snapshot.statement, quoted) or supports_cut(
-        snapshot.statement, before, quoted) else None
+        snapshot.statement, before, quoted, about=about) else None
 
 
 def _told_tie(statement: str, told: Sequence[tuple[QuoteSpanV1, str]], name: str,

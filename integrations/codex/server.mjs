@@ -40,8 +40,10 @@ import { createInterface } from 'node:readline';
 async function loadCore() {
   for (const dir of ['./core/', '../core/']) {
     try {
-      const [autostart, token, forget, hooks, http] = await Promise.all(['autostart.mjs', 'token.mjs', 'forget.mjs', 'hooks.mjs', 'http.mjs'].map((name) => import(new URL(dir + name, import.meta.url).href)));
-      return { autostart, token, forget, hooks, http };
+      const names = ['autostart.mjs', 'token.mjs', 'forget.mjs', 'hooks.mjs', 'http.mjs', 'recent.mjs'];
+      const [autostart, token, forget, hooks, http, recent] = await Promise.all(
+        names.map((name) => import(new URL(dir + name, import.meta.url).href)));
+      return { autostart, token, forget, hooks, http, recent };
     } catch {
       // not here
     }
@@ -51,7 +53,7 @@ async function loadCore() {
 const core = await loadCore();
 
 const SERVER_NAME = 'quotemem';
-const SERVER_VERSION = '0.3.3';
+const SERVER_VERSION = '0.3.4';
 const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const MAX_ID_CHARS = 1024;
@@ -488,9 +490,16 @@ const forgetPlans = new Map();
 // any batch it saves later with words from before (Cursor's CLI saves a run
 // only at its end). Only a forget carried out: one confirmed, or one that
 // found nothing because this run's words are not saved yet; never a plan
-// the model prepared and then left.
+// the model prepared and then left. Without such an adapter only the time
+// of the forget is noted, with no words (core/recent.mjs noteForgetTime):
+// the plugins' recall on this computer then gives no recent message for a
+// while.
 async function keepForgotten(statement) {
-  if (!settings.autoCapture || !settings.url || !core?.forget || typeof statement !== 'string') return;
+  if (!settings.url || !core?.forget || typeof statement !== 'string') return;
+  if (!settings.autoCapture) {
+    core.recent?.noteForgetTime?.(process.env, { url: settings.url, userId: userId() });
+    return;
+  }
   try {
     await core.forget.noteForgotten(process.env, { url: settings.url, userId: userId() }, statement);
   } catch {

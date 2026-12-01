@@ -10,7 +10,8 @@
 //   queue/<stamp>-<pid>-<seq>-<owner>-<key>.json   one job per file, FIFO by name;
 //                                                  key = sha16([owner, request_id])
 //   owners/<owner>/state.json                      {pausedUntil} after a refused token, {storedAt},
-//                                                  {cappedUntil} the spend cap's last reset
+//                                                  {cappedUntil} the spend cap's last reset,
+//                                                  {chatForgetAt} the service's last in-chat forget
 //   owners/<owner>/flusher.lock                    the one running flusher of this owner
 //   owners/<owner>/owner.json                      {url, userId, credential (a hash), settings
 //                                                  without the token}: an owner whose chats a waiting
@@ -77,7 +78,8 @@ import { AUTH_PAUSE_MS, backoffMs, pollDelayMs, rotateJob, sendAdd, validJob } f
 import { serviceToken } from './token.mjs';
 
 export const FLUSHER_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'flusher.mjs');
-const JOB_FILE = /^(\d{15})-(\d+)-(\d{6})-([0-9a-f]{16})-([0-9a-f]{16})\.json$/;
+/** A job file's name: its stamp (ms), pid, sequence, owner and key. */
+export const JOB_FILE = /^(\d{15})-(\d+)-(\d{6})-([0-9a-f]{16})-([0-9a-f]{16})\.json$/;
 // A job file of the earlier layout, whose name names no owner.
 const LEGACY_JOB_FILE = /^\d{15}-\d+-\d{6}-[0-9a-f]{16}\.json$/;
 // How often one queue object looks for files of the earlier layout.
@@ -124,6 +126,10 @@ const MAX_CHAT_FORGETS = 20;
 // reach answers again, and how long it waits for the answer.
 export const PROBE_EVERY_MS = 30_000;
 const PROBE_TIMEOUT_MS = 3000;
+// While the flusher waits only to read saved batches again, it looks this
+// often for a job queued meanwhile, and sends it at once: the words of a turn
+// that just ended are searchable once the service has saved them.
+export const NEW_JOB_CHECK_MS = 100;
 
 let lastStamp = 0;
 let seq = 0;
@@ -799,6 +805,16 @@ function leftElsewhere(queue, settings, log) {
  * @returns {Promise<'empty'|'busy'|'waiting'|'stopped'|'foreign'>} `foreign`:
  *   nothing of this owner is left, but this user's jobs for another service are.
  */
+// Sleep for `ms`, or until a job of this owner not among `entries` is queued.
+async function sleepUntilQueued(queue, entries, ms, signal) {
+  const known = new Set(entries.map((entry) => entry.name));
+  const end = Date.now() + ms;
+  while (!signal?.aborted && Date.now() < end) {
+    await sleep(Math.min(NEW_JOB_CHECK_MS, end - Date.now()), signal);
+    if (queue.entries().some((entry) => !known.has(entry.name))) return;
+  }
+}
+
 export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LIFETIME_MS } = {}) {
   const queue = new DiskQueue(settings, log);
   let handle = tryLock(queue.lockFile, { staleMs: FLUSHER_STALE_MS });
@@ -929,7 +945,10 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
             }
             return 'waiting';
           }
-          await sleep(wait, signal);
+          // Nothing unsent holds the queue: a job queued during the wait is
+          // sent when it appears, not after the wait.
+          if (blocking === null) await sleepUntilQueued(queue, entries, wait, signal);
+          else await sleep(wait, signal);
           continue;
         }
         continue;
@@ -1023,8 +1042,14 @@ export async function runFlusher(settings, log, { signal, maxLifetimeMs = MAX_LI
           retryOrDrop(queue, entry, job, result.why, backoffMs(settings, job));
         }
       } else if (result.kind === 'stored') {
+        // Noted before the batch is removed: a reader that finds it gone
+        // reads the time of its store (HookMemory.queuedFor), and of the
+        // service's own forget of a request in it, after which no earlier
+        // message is recalled from this computer's files (recent.mjs).
+        const at = Date.now();
+        const heard = result.asked > 0 ? { chatForgetAt: at } : {};
+        queue.setState({ ...queue.state(), storedAt: at, ...heard });
         try { fs.unlinkSync(entry.file); } catch { /* gone */ }
-        queue.setState({ ...queue.state(), storedAt: Date.now() });
         // The service's in-chat forget of a request in this batch: the next
         // prompt of this user tells the user what it did.
         if (result.forgets.length > 0) await queue.addChatForgets(result.forgets);

@@ -758,8 +758,10 @@ test('silent forget: earlier turns stored first, then prepare and confirm, then 
 });
 
 test('silent forget: a slow save gives the "in the background" note; off leaves it to the tools', async () => {
+  // The save takes 6 s, far longer than the turn's 300 ms forget wait plus
+  // the turn's own work on a loaded machine.
   const server = await stubServer({
-    '/memory/add': () => ({ delay: 1500, body: { success: true } }),
+    '/memory/add': () => ({ delay: 6000, body: { success: true } }),
     '/memory/forget/prepare': () => ({ body: { schema_version: 1, status: 'nothing_matched', confirmation: null, candidates: [] } }),
   });
   const ctx = fakeCtx(root);
@@ -769,10 +771,11 @@ test('silent forget: a slow save gives the "in the background" note; off leaves 
   await turn(ctx, sess, 1, 'My gym is downtown.', 'Downtown gym.');
   const started = Date.now();
   const decision = await turn(ctx, sess, 2, 'Please forget that my gym is downtown.', 'Ok.');
-  assert.ok(Date.now() - started < 1400, 'the turn waited only the forget timeout');
+  const waited = Date.now() - started;
+  assert.ok(waited < 4000, `the turn waited only the forget timeout, not the save (${waited} ms)`);
   assert.match(decision.messages[0].content[0].text, /being forgotten in the background, after the latest conversation is saved/);
   // The forget still runs after the save.
-  await waitFor(() => server.of('/memory/forget/prepare').length === 1, 5000, 'forget after the save');
+  await waitFor(() => server.of('/memory/forget/prepare').length === 1, 20_000, 'forget after the save');
   assert.ok(server.of('/memory/forget/prepare')[0].at >= server.adds()[0].done);
   ctx.dispose();
   await server.close();

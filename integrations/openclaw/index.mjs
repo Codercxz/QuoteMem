@@ -111,7 +111,7 @@ export function registerQuoteMem(api, { env = process.env } = {}) {
       // OpenClaw keeps no timer for idle chats: the background flusher does
       // (idleWait), so a chat's last turns are saved after the idle time even
       // when no later turn comes, or the gateway stops.
-      memory = new HookMemory({ settings: { ...settings, userId }, log, host, label: 'QuoteMem OpenClaw plugin', env: full, idleWait: true });
+      memory = new HookMemory({ settings: { ...settings, userId }, log, host, label: 'QuoteMem OpenClaw plugin', env: full, idleWait: true, listFolder: true });
       memories.set(userId, memory);
     }
     return memory;

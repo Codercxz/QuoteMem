@@ -153,6 +153,7 @@ would forget the other fact.
 from __future__ import annotations
 
 import contextvars
+import functools
 import hashlib
 import json
 import re
@@ -218,13 +219,34 @@ from quotemem.core.forget_detail import (
     attribute,
     detail_request,
     detail_reworded,
+    names_only,
     owned,
     quote_forms,
     quote_ranges,
+    rest_told,
+    shows_age,
     with_thing,
     workplace_values,
 )
 from quotemem.core.forget_detail import detail_values as detail_request_values
+from quotemem.core.forget_left import (
+    ASKED_VALUE_PURPOSE,
+    FACT_NAME_PURPOSE,
+    FACT_VERB_PURPOSE,
+    bare_fact,
+    date_or_amount,
+    fact_names,
+    fact_verbs,
+    part_shown,
+    reads_kept,
+    request_values,
+    restates_fact,
+    taken_codes,
+    user_verb,
+    value_candidates,
+    value_key,
+    value_shown,
+)
 from quotemem.core.forget_match import (
     LINKED,
     PARENTHESIZED_FORM,
@@ -289,6 +311,7 @@ from quotemem.core.forget_reword import (
     reworded_statement,
     shows,
     tie_descriptions,
+    title_before,
     value_pattern,
 )
 from quotemem.core.forget_state import (
@@ -309,6 +332,7 @@ from quotemem.core.privacy import (
     english,
     fact_terms,
     naming_value,
+    shown_terms,
     support_words,
 )
 from quotemem.core.query import ScopeV1
@@ -322,7 +346,9 @@ from quotemem.core.recall_agent import (
     content_terms,
     content_words,
     forget_shadowed,
+    may_request,
     replacement_ranges,
+    request_ranges,
     request_sentences,
     shadow_terms,
     surviving_names,
@@ -345,13 +371,18 @@ from quotemem.core.statement import (
 from quotemem.core.vector_score import UnitVector, cosine, unit_vector
 from quotemem.ingestion.forget_requests import (
     asked_part,
+    bears_title,
     is_request,
     lived_value,
     old_value,
+    person_only,
     request_reach,
     requested,
     tells_new,
+    titled_as_asked,
+    titles_agree,
     whole_referent,
+    without_title,
 )
 from quotemem.ingestion.relearn import asserts
 from quotemem.providers.auth import PrincipalGrant
@@ -373,6 +404,7 @@ from quotemem.store.forget_admission import (
     names_value,
     naming_parts,
     predicate_words,
+    value_terms,
 )
 from quotemem.store.forget_run import (
     ForgetOwner,
@@ -383,7 +415,13 @@ from quotemem.store.forget_run import (
     naming_only,
     workspace_embedding,
 )
-from quotemem.store.indexed import EvidenceRows, MemoryTableRows, RevisionRows, TombstoneRows
+from quotemem.store.indexed import (
+    MAX_PAGE_SIZE,
+    EvidenceRows,
+    MemoryTableRows,
+    RevisionRows,
+    TombstoneRows,
+)
 from quotemem.store.memory_commit import readability
 from quotemem.store.writer import RowWrite, Writer
 
@@ -831,6 +869,36 @@ def _shows_name(statement: str, name: str) -> bool:
     return re.search(rf"(?<![\w-]){re.escape(name)}(?![\w-])", statement) is not None
 
 
+def _given_titles(heads: Iterable[MemorySnapshotV2], names: Iterable[tuple[str, str]],
+                  ) -> dict[tuple[str, str], set[str]]:
+    """The titles an entity's own memories give a Latin name of ``names`` before it ("prof" of
+    "The user's thesis advisor is Prof. Lee.", `title_before`), by (entity, name): the name
+    after another title is another person's ("Dr. Lee")."""
+    wanted = [(entity, name) for entity, name in names if name.isascii()]
+    found: dict[tuple[str, str], set[str]] = {}
+    for snapshot in heads:
+        own = {snapshot.entity_id, *snapshot.about_entity_ids,
+               *(entry.entity_id for entry in snapshot.naming)}
+        for entity, name in wanted:
+            if entity in own:
+                found.setdefault((entity, name), set()).update(
+                    title for match in re.finditer(
+                        rf"(?<![0-9A-Za-z]){re.escape(name)}(?![0-9A-Za-z])",
+                        snapshot.statement)
+                    if (title := title_before(snapshot.statement, match.start())))
+    return found
+
+
+def _titled_otherwise(name: str, texts: Iterable[str], titles: Set[str]) -> bool:
+    """Whether every showing of a Latin name in ``texts`` stands after a title, and none after
+    one of ``titles`` (the forgotten one's, `_given_titles`): "Dr. Lee" beside "Prof. Lee" is
+    another person; a bare "Lee" may be the same one."""
+    shown = [title_before(text, match.start()) for text in texts for match in re.finditer(
+        rf"(?<![0-9A-Za-z]){re.escape(name)}(?![0-9A-Za-z])", text)]
+    return bool(titles) and bool(shown) and all(
+        title is not None and title not in titles for title in shown)
+
+
 def _told(snapshots: Iterable[MemorySnapshotV2]) -> set[str]:
     """The entities the memories are about: their primary and other anchored entities."""
     return {entity for snapshot in snapshots
@@ -1146,6 +1214,25 @@ def _rewordable(row: _Candidate, cover: Sequence[QuoteSpanV1]) -> bool:
                   for span in row.quotes)
 
 
+def _outside_ranges(text: str, ranges: Sequence[tuple[int, int]]) -> str:
+    """What ``text`` keeps readable outside ``ranges``, each kept run apart: "My son Leo just
+    turned seven" of "My 7-year-old son Leo just turned seven" without "7-year-old"."""
+    kept: list[str] = []
+    at = 0
+    for start, end in sorted(ranges):
+        kept.append(text[at:start])
+        at = max(at, end)
+    kept.append(text[at:])
+    return " ".join(kept)
+
+
+def _residual_detail(detail: DetailRequest | None) -> bool:
+    """Whether a prepare reads what else still tells what it forgets (`_residuals`): any
+    request but one for a detail other than an age, whose forms alone the forget reads; an age
+    other words may tell ("her third birthday party")."""
+    return detail is None or detail.aspect == "age"
+
+
 def _old_car(statement: str, sentence: str) -> bool:
     """Whether ``statement`` asks plainly for an old car of the user's ("我以前那辆车", "my old
     car"), with no new one told in the words it was said in (``sentence``): a request the
@@ -1160,13 +1247,16 @@ def _old_car(statement: str, sentence: str) -> bool:
     return _OLD_KIND_WORDS["car"].search(_OLD_JUDGED.get(kind, kind)) is not None
 
 
-def _unheld_pieces(part: Mapping[str, object]) -> list[str]:
-    """The readable pieces of an Evidence part's text: what lies between its withheld ranges."""
+def _unheld_pieces(part: Mapping[str, object],
+                   more: Sequence[tuple[int, int]] = ()) -> list[str]:
+    """The readable pieces of an Evidence part's text: what lies between its withheld ranges
+    (and the byte ranges ``more`` of its text, when given)."""
     raw = cast(str, part["text"]).encode("utf-8")
     base = cast(int, part["byte_start"])
-    cuts = sorted((max(0, cast(int, span["byte_start"]) - base),
-                   min(len(raw), cast(int, span["byte_end"]) - base))
-                  for span in cast(list[dict[str, object]], part["withheld_spans"]))
+    cuts = sorted([*((max(0, cast(int, span["byte_start"]) - base),
+                      min(len(raw), cast(int, span["byte_end"]) - base))
+                     for span in cast(list[dict[str, object]], part["withheld_spans"])),
+                   *more])
     pieces: list[str] = []
     at = 0
     for low, high in [*cuts, (len(raw), len(raw))]:
@@ -1174,6 +1264,68 @@ def _unheld_pieces(part: Mapping[str, object]) -> list[str]:
             pieces.append(raw[at:low].decode("utf-8", "ignore"))
         at = max(at, high)
     return [piece for piece in pieces if piece.strip()]
+
+
+def _search_asked(text: str) -> tuple[str, ...]:
+    """What a text, read as one user message, asks to forget, as Search's request finder reads
+    it (``api/bench_search._asked``)."""
+    return tuple(asked_part(statement) for statement in requested(text, complete=True))
+
+
+def _search_reach(sentence: str) -> int | None:
+    """Where the request of a request sentence ends, as Search reads it (``api/bench_search.
+    _reach``)."""
+    return request_reach(sentence, complete=True)
+
+
+def _search_pieces(part: Mapping[str, object]) -> list[str]:
+    """The pieces of an Evidence part's text that Search delivers: its readable pieces
+    (`_unheld_pieces`), less the words of a forget request a user's part makes, which an agent
+    read withholds as Search reads them (``core/recall_agent.request_ranges``, gated by
+    ``may_request``): a forget request no finder reads stays delivered, and read."""
+    text = cast(str, part["text"])
+    if part["role"] == "assistant" or not may_request(text):
+        return _unheld_pieces(part)
+    ranges, _ = request_ranges(text, _search_asked, _search_reach)
+    return _unheld_pieces(part, ranges)
+
+
+_SQUEEZE: Final = re.compile("[\\s\\-·•.]")
+"""What a code may be written apart with, left out of a text before a probe reads it."""
+_FIGURED: Final = re.compile("\\d|[一二两三四五六七八九十百千万]")
+"""What every text showing a date or an amount holds (`forget_left.value_shown`): a digit, or a
+Han numeral."""
+
+
+def _folded(text: str) -> str:
+    """A text in any case, its curly apostrophes straight, as `_probe` reads it."""
+    return text.casefold().replace("’", "'")
+
+
+def _han_pieces(text: str) -> list[str]:
+    """Every piece of two to sixteen characters of a text's Han runs: a Han name a request
+    gives may be any piece of a run of a text the forget took (a firm inside "the user works at
+    the firm" written as one run)."""
+    return [run[start:end] for run in _HAN_RUN.findall(text) for start in range(len(run))
+            for end in range(start + 2, min(len(run), start + 16) + 1)]
+
+
+def _probe(value: str) -> str:
+    """Characters every text showing ``value`` holds in any case (`_folded`), its spaces,
+    hyphens and dots aside (`_SQUEEZE`): a code's last four (each of its forms ends with them),
+    an e-mail address whole, a name's first word, a Han value's first character; none for a
+    date or an amount (`forget_left.date_or_amount`), which another text may write in another
+    form: a text holding a digit or a Han numeral (`_FIGURED`) is read for it."""
+    folded = _folded(value)
+    if "@" in folded:
+        return folded
+    if date_or_amount(value):
+        return ""
+    squeezed = _SQUEEZE.sub("", folded)
+    if any(char.isdigit() for char in squeezed):
+        return squeezed[-4:]
+    han = next((char for char in folded if "㐀" <= char <= "鿿"), None)
+    return han if han is not None else folded.split()[0]
 
 
 def _code_located(values: Sequence[str], texts: Sequence[str]) -> list[str]:
@@ -1231,7 +1383,9 @@ class _PlanRecord:
     """What a complete prepare recorded of its plan (``ForgetKeptPlanV1``): whether a record
     is ``held``, the memories it names, the targets it read past, what the judge confirmed
     it takes (``allowed``), whether its request asked a nickname, the memories it rewords
-    (``rewordings``) and what its request asked (``asked``, ``name_asked``)."""
+    (``rewordings``), what its request asked (``asked``, ``name_asked``), the digests of
+    the values its words name (``named``) and of the names and the verb of the fact they
+    state (``told``)."""
 
     listed: frozenset[str]
     past: frozenset[str]
@@ -1244,6 +1398,8 @@ class _PlanRecord:
     rewordings: tuple[ForgetRewordPlanV1, ...] = ()
     asked: frozenset[ContentBindingDigest] = frozenset()
     name_asked: bool = False
+    named: frozenset[ContentBindingDigest] = frozenset()
+    told: frozenset[ContentBindingDigest] = frozenset()
 
 
 _ASKED_WORDS: Final = frozenset(content_terms(
@@ -1284,7 +1440,7 @@ def _overlaps(span: QuoteSpanV1, quotes: Sequence[QuoteSpanV1]) -> bool:
 
 _NUMBER: Final = re.compile(r"\d{2,}")
 _HAN_CONTRAST: Final = re.compile(
-    r"(?:不|没|非|以前|原来|之前|曾经|代替|取代|替代)[^,;，；、。！？!?\n]*")
+    r"(?:不|没|非|以前|原来|原先|之前|曾经|代替|取代|替代)[^,;，；、。！？!?\n]*")
 """A Chinese clause's part from a word that says what is not, or no longer, the case: the
 "not 14 Oak Street" of "I live at 27 Pine Lane now, not 14 Oak Street" said in Chinese, or a
 "no longer at" a company. A word that names the new value ("switched to", "renamed") is
@@ -1292,35 +1448,148 @@ none."""
 
 
 _EN_CONTRAST: Final = re.compile(
-    r"(?:,\s*not|,\s*no\s+longer|,?\s+rather\s+than|,?\s+instead\s+of)\s+(?P<value>[^,;]+)"
+    r"(?:,\s*not|,\s*no\s+longer|,?\s+rather\s+than|,?\s+instead\s+of"
+    r"|,?\s+(?P<andnot>(?:and|but)\s+not))"
+    r"\s+(?P<value>[^,;]+)"
     r"|^\s*(?:instead\s+of|rather\s+than)\s+(?P<lead>[^,;]+?)\s*,", re.IGNORECASE)
 """An English contrast naming what is not the case beside what is: "14 Oak Street." of "...,
-not 14 Oak Street.", "playing badminton" of "Instead of playing badminton, ...". A change told
-by its verb ("left Xuhui", "no longer plays") is the move and change rules' own
-(``names_replaced``), which read whose fact it is and its predicate."""
+not 14 Oak Street.", "BA2490." of "... BA1170 now and not BA2490.", "playing badminton" of
+"Instead of playing badminton, ...". A change told by its verb ("left Xuhui", "no longer
+plays") is read as ended (`_EN_ENDED`) and by the move and change rules
+(``names_replaced``), which read whose fact it is and its predicate. An "and not" or "but
+not" one (``andnot``) is read by rule only about the subject of the fact it names
+(`_ruled_contrasts`)."""
 
+_TITLE_WORDS: Final = ("Dr", "Mr", "Mrs", "Ms", "Mx", "Prof", "St", "Mt", "Jr", "Sr")
+"""The titles a name is told with, whose period ends no sentence ("Dr. Lee")."""
+_SENTENCE_DOT: Final = r"\." + "".join(rf"(?<!\b{title}\.)" for title in _TITLE_WORDS) + (
+    r"(?=\s|$)")
+"""A period that ends a sentence: before a space or the end, never after a title nor inside an
+e-mail address or a number ("3.5")."""
+_IN_CLAUSE: Final = (r"(?:[^,;.!?\n]|\.(?:(?!\s|$)|"
+                     + "|".join(rf"(?<=\b{title}\.)" for title in _TITLE_WORDS) + r"))")
+"""A character of an English clause: any but a clause mark, a period too when it ends no
+sentence (`_SENTENCE_DOT`)."""
 
 _EN_ENDED: Final = re.compile(
     r"\bno\s+longer\b[^,;]*"
-    r"|(?:^|[,;])\s*(?P<gone>[^,;]*?\bany\s?more)\b"
+    r"|(?:^|[,;])\s*(?P<gone>[^,;]*?\bany(?:\s?more|\s+longer))\b"
     r"|\b(?:stopped|quit)\s+[^,;]*"
     r"|\b(?:moved|switched|changed|transferred)\s+(?:away\s+)?(?P<left>from\s+[^,;]+?)"
     r"(?=\s+(?:to|into)\b|[,;]|$)"
-    r"|\b(?:used\s+to|previously|formerly)\b[^,;]*"
-    r"|\b(?:previous|former)\s+\w+[^,;]*", re.IGNORECASE)
+    r"|\b(?P<before>used\s+to|previously|formerly)\b[^,;]*"
+    r"|\b(?P<prior>previous|former)\s+\w+[^,;]*", re.IGNORECASE)
 """An English part that names a value as no longer the case with no contrast beside it: "no
-longer freelances for Ostrander", "I don't live at 3 Quarry Lane anymore", "stopped using
-an old address", "from Thistle Road" of "moved from Thistle Road to Saffron Avenue", "the
-previous one was 07700 900 552". Read by rule alone (`_named_values`)."""
+longer freelances for Ostrander", "I don't live at 3 Quarry Lane anymore" (or "any more", "any
+longer"), "stopped using an old address", "from Thistle Road" of "moved from Thistle Road to
+Saffron Avenue", "used to work at Ruijin Hospital", "the previous one was 07700 900 552". The
+rule reads them (`_named_values`); a part of `_EN_ENDED_MORE` never hides one."""
+_EN_ENDED_MORE: Final = re.compile(
+    r"\b(?P<went>left)\s+(?!(?:for|behind|over|with|to|on|in|at|after|before|early|late|home|"
+    r"alone|me|him|her|them|us|it|a|an|my|our|his|their|your)\b)[^,;]*?"
+    r"(?=\s+(?:for|to|and|with|after|before|at|because|since|when|so|but|then|early|late|"
+    r"this|tonight|today|no\s+longer|stopped|quit|used\s+to|previously|formerly|previous|"
+    r"former|moved|relocated|switched|changed|transferred)\b|[,;.!?]|$)"
+    r"|\b(?:moved|relocated)\s+(?:away\s+|out\s+|back\s+)?"
+    r"(?P<left>(?:from|out\s+of)\s+[^,;]+?)(?=\s+(?:to|into)\b|[,;]|$)"
+    r"|\b(?:moved|switched|changed|transferred)\s+(?P<object>(?:(?:my|our|his|her|their|the|"
+    r"the\s+user['’]s)\s+)?[a-z][\w'’-]*(?:\s+[a-z][\w'’-]*)?)\s+"
+    r"(?P<moving>from\s+[^,;]+?)(?=\s+(?:to|into)\b|[,;]|$)"
+    r"|(?:^|(?<=[.;!?\n]))\s*(?P<past>previously|formerly|in\s+the\s+past|until\s+recently)"
+    r"\s*,[^,;]*", re.IGNORECASE)
+"""More English parts that name a value as no longer the case: "left Saint Elwin" of "I left
+Saint Elwin; ...", up to a word that names a value as ended too ("left because I" of "I left
+because I no longer work there"), "from Thistle Road" of "We moved out of Thistle Road" ("moved
+from" is `_EN_ENDED`'s), "from 5521" of "I changed my PIN from 5521 to 7730" (a change of the
+thing it names, ``object``), "Previously, I worked at Ruijin Hospital.". The rule reads them
+more narrowly than `_EN_ENDED`'s, and leavings not at all: the judge reads those
+(`_ended_kinds`)."""
+_ENDED_WORDS: Final = re.compile(
+    r"no\s+longer|any(?:\s?more|\s+longer)|\b(?:stopped|quit|left|moved|relocated|switched|"
+    r"changed|transferred|used\s+to|previous(?:ly)?|former(?:ly)?|in\s+the\s+past|"
+    r"until\s+recently)\b", re.IGNORECASE)
+"""The words every part of `_EN_ENDED` holds: a text with none of them has no such part."""
+
+_EN_VOID: Final = re.compile(
+    r"(?:^|(?<=[,;!?\n])|(?<=\.)(?=\s)"
+    + "".join(rf"(?<!\b{title}\.)" for title in _TITLE_WORDS) + r")"
+    rf"{_IN_CLAUSE}*?\b(?P<ends>"
+    r"(?:is|are|was|were)\s+no\s+longer\s+(?P<mine>my|mine|our|ours|the\s+user['\u2019]s)\b"
+    rf"(?![ \t]+[\w-]+['\u2019]s\b){_IN_CLAUSE}*"
+    r"|(?:is|are|was|were)\s+no\s+longer\s+(?:valid|in\s+use|used|active|current|working|"
+    r"correct|needed|available|in\s+service)\b"
+    r"|no\s+longer\s+(?:works?|applies|apply|exists?)\b"
+    r"(?!\s+(?:at|for|in|with|as|on|from|to|under)\b)"
+    r"|(?:is|are|was|were|has\s+been|have\s+been|got)\s+(?:cancell?ed|expired|deactivated|"
+    r"disabled|disconnected|replaced|invalid|void(?:ed)?|retired|discontinued|obsolete|"
+    r"revoked|closed|out\s+of\s+"
+    r"(?:date|use|service))\b"
+    r"|(?:has|have)\s+expired\b|\b(?:expired|lapsed)\b"
+    r"|(?:isn['\u2019]t|is\s+not|aren['\u2019]t|are\s+not|wasn['\u2019]t|was\s+not)\s+"
+    r"(?:valid|in\s+use|active|current)\b"
+    r"|(?:isn['\u2019]t|is\s+not|aren['\u2019]t|are\s+not|wasn['\u2019]t|was\s+not)\s+"
+    r"(?P<ours>my|mine|our|ours|the\s+user['\u2019]s)\b(?![ \t]+[\w-]+['\u2019]s\b)"
+    rf"{_IN_CLAUSE}*?\bany(?:\s?more|\s+longer)\b)", re.IGNORECASE)
+"""An English clause naming a value before the words saying it no longer holds (``ends``):
+"1745 is no longer valid" of "The door code changed to 2960, so 1745 is no longer valid.", "My
+old locker code 4471 no longer works", an old e-mail address before "no longer works", "the
+old 365102 is cancelled", "Dr. Vantreese is no longer my dentist" and "Brindle House
+isn't my local anymore" (one of the user's own: ``mine``, ``ours``; never "no longer my
+sister's dentist")."""
+_VOID_WORDS: Final = re.compile(
+    r"no\s+longer|cancel|expired|lapsed|deactivated|disabled|invalid|void|retired|"
+    r"discontinued|obsolete|revoked|closed|disconnected|replaced|out\s+of|n['’]t\b|\bnot\b",
+    re.IGNORECASE)
+"""The words every clause of `_EN_VOID` holds: a text with none of them has no such clause."""
 
 _HAN_ENDED: Final = re.compile(
-    r"\u4ece[^,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n]*?(?=\u642c|\u6362|\u8f6c|\u6539)"
-    r"|(?:\u79bb\u5f00|\u505c\u7528|\u6362\u6389)[^,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n]*")
-"""A Chinese part that names a value as no longer the case: the place moved away from, ahead
-of the verb of moving or changing, or what is left or no longer used."""
+    r"\u4ece[^,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n]*?"
+    r"(?=\u642c|\u6362|\u8f6c|\u6539)"
+    r"|(?P<quit>\u4ece[^,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n]*?)"
+    r"(?=\u8f9e(?:\u804c|\u53bb|\u6389))"
+    r"|(?:\u79bb\u5f00|\u505c\u7528|\u6362\u6389|\u8f9e\u53bb|\u8f9e\u6389)"
+    r"[^,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n]*"
+    r"|(?P<change>(?:^|(?<=[,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n]))"
+    r"[^,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n\u4ece]+?)"
+    r"(?=(?:\u6362|\u6539)\u4e86?(?:\u6210|\u4e3a|\u5230))")
+"""A Chinese part that names a value as no longer the case: the place moved away from, ahead of
+the verb of moving or changing, the place resigned from, ahead of 辞职, 辞去 or 辞掉 (``quit``:
+"从华美医院" of "我从华美医院辞职了"), what is left, resigned or no longer used, or what a
+clause telling what a value changed to names ahead of its verb ("门禁密码1745" of "门禁密码
+1745改成2960了", "我把手机号13912345678" of "我把手机号13912345678改成了13698765432")."""
+_HAN_NOT_MINE: Final = re.compile(
+    "(?:^|(?<=[,;，；、。！？!?\n]))"
+    "(?P<lead>[^,;，；、。！？!?\n]+?)"
+    "(?:不再是|(?:已经|早就|早已)不是)"
+    "我们?的")
+"""A Chinese clause naming one that is no longer the user's: "李医生" of "李医生不再是我的牙医
+了" (不再是, 已经不是 or 早就不是, then 我的 or 我们的; never "不再是我妈妈的")."""
+
+_HAN_VOID: Final = re.compile(
+    "(?:^|(?<=[,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n]))"
+    "(?P<lead>[^,;\uff0c\uff1b\u3001\u3002\uff01\uff1f!?\n]*?)"
+    "(?:\u4e0d(?:\u518d)?(?:\u80fd)?(?:\u4f7f)?\u7528\u4e86|\u6ca1\u7528\u4e86|\u4f5c\u5e9f"
+    "|\u5931\u6548|\u8fc7\u671f|\u6ce8\u9500|\u505c\u7528|\u4e0d\u7b97\u6570|\u4e0d\u4f5c\u6570"
+    "|\u65e0\u6548)")
+"""A Chinese clause naming a value before the words saying it no longer holds: "旧的 818256
+不用了" of "借书证换了新号 18256，旧的 818256 不用了。" (不用了, 不能用了, 作废, 失效, 过期, 注销,
+停用, 无效; `_han_void` reads which value)."""
+_HAN_OLD_VALUE: Final = re.compile(
+    "(?P<mark>旧|原来|原先|以前|之前|老(?=号|地址|账号|卡|邮箱|电话|手机|车牌|密码|门牌|工号|会员))"
+    "[^我你他她在]{0,16}$")
+"""An old mark (``mark``) opening the value right before the words that end it ("旧的 818256 "
+of "旧的 818256 不用了", "老地址上海路18号已经" of "老地址上海路18号已经不用了"), with no clause of
+its own between them (no 我, 你, 他, 她 or 在)."""
+_HAN_THEIRS: Final = re.compile(
+    "(?:他们|她们|他|她|它|别人|人家|儿子|孩子|妻子|女儿|丈夫|老公|老婆|妈妈|妈|爸爸|爸|姐姐|姐|"
+    "妹妹|妹|哥哥|哥|弟弟|弟|爷爷|奶奶|外公|外婆|同事|同学|朋友|室友|邻居|老板|老师|领导)的")
+"""Someone else's, in Chinese ("同事的" of "我同事的旧工牌", "他的", "姐姐的"): what follows is
+another's thing."""
+
 
 _EN_USER: Final = re.compile(
-    r"\W*(?:[\w'\u2019-]+\s+){0,3}?(?:i|we|the\s+user)\b(?!['\u2019]s)", re.IGNORECASE)
+    r"\W*(?:(?:previously|formerly|in\s+the\s+past|until\s+recently)\s*,\s*)?"
+    r"(?:[\w'\u2019-]+\.?\s+){0,3}?(?:i|we|the\s+user)\b(?!['\u2019]s)", re.IGNORECASE)
 _HAN_USER: Final = re.compile(
     "[^\uff0c,\uff1b;\u3002\uff01\uff1f!?]{0,4}?(?:\u6211\u4eec|\u6211|\u7528\u6237)"
     "(?![\u7684\u59b9\u59d0\u54e5\u5f1f\u7238\u5988\u7237\u5976\u513f\u5973\u540c\u670b"
@@ -1328,7 +1597,9 @@ _HAN_USER: Final = re.compile(
 """A clause whose subject is the user: "I", "we" or "the user" within its first words ("Last
 month I moved"), never "the user's"; in Chinese, the user's own word, never one of a
 relative, a friend or a pet ("my sister")."""
-_CLAUSE_START: Final = re.compile(r"[.!?;,\uff0c\uff1b\u3002\uff01\uff1f\n]")
+_CLAUSE_START: Final = re.compile(
+    r"[!?;,\uff0c\uff1b\u3002\uff01\uff1f\n]|" + _SENTENCE_DOT)
+"""Where a clause ends: a clause mark, or a period that ends a sentence (`_SENTENCE_DOT`)."""
 
 _GLOSSED: Final = re.compile(r"[\uff08(][^\uff08\uff09()]{1,60}[\uff09)]")
 """A gloss in parentheses after a word ("older male cousin" glossed in Chinese): no name."""
@@ -1336,35 +1607,1015 @@ _GLOSSED: Final = re.compile(r"[\uff08(][^\uff08\uff09()]{1,60}[\uff09)]")
 _EMAIL: Final = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 
+def _clause_at(text: str, at: int) -> str:
+    """The clause of ``text`` holding position ``at``: from its last clause mark before it."""
+    return text[max((match.end() for match in _CLAUSE_START.finditer(text, 0, at)), default=0):]
+
+
 def _users(text: str, at: int) -> bool:
     """Whether the clause of ``text`` holding position ``at`` has the user as its subject
     (`_EN_USER`, `_HAN_USER`)."""
-    start = max((match.end() for match in _CLAUSE_START.finditer(text, 0, at)), default=0)
-    clause = text[start:]
+    clause = _clause_at(text, at)
     return bool(_EN_USER.match(clause) or _HAN_USER.match(clause))
 
 
-def _ended_ranges(text: str) -> list[tuple[int, int, bool]]:
-    """The ranges of a text's parts that name a value as no longer the case (`_EN_ENDED`,
-    `_HAN_ENDED`), each with whether the user is its clause's subject (`_users`): "Tom
-    stopped playing at the Xuhui club" tells nothing of the user."""
-    ranges = [match.span("gone") if match["gone"] is not None
-              else match.span("left") if match["left"] is not None else match.span()
-              for match in _EN_ENDED.finditer(text)]
-    ranges += [match.span() for match in _HAN_ENDED.finditer(text)]
-    return [(low, high, _users(text, low)) for low, high in ranges]
+_ANY_STOP: Final = re.compile(r"[.!?;,，；。！？\n]")
+"""A clause mark or any period, one after a title or inside an address too."""
+_EN_USER_NEAR: Final = re.compile(
+    r"\W*(?:[\w'’-]+\s+){0,3}?(?:i|we|the\s+user)\b(?!['’]s)", re.IGNORECASE)
+"""A clause whose subject is the user: "I", "we" or "the user" within its first words."""
+
+
+def _users_from_any_stop(text: str, at: int) -> bool:
+    """Whether the clause of ``text`` holding position ``at``, read from its last clause mark
+    or period of any kind (`_ANY_STOP`: "Lee and I ..." of "My GP Dr. Lee and I ..."), has the
+    user as its subject (`_EN_USER_NEAR`, `_HAN_USER`)."""
+    start = max((match.end() for match in _ANY_STOP.finditer(text, 0, at)), default=0)
+    clause = text[start:]
+    return bool(_EN_USER_NEAR.match(clause) or _HAN_USER.match(clause))
+
+
+_OWNER: Final = re.compile(
+    r"\W*(?:(?:previously|formerly|in\s+the\s+past|until\s+recently)\s*,\s*)?"
+    r"(?:(?:so|and|but|then)\s+)?(?P<owner>my|our|the\s+user['’]s|the)\s+", re.IGNORECASE)
+"""How a clause's subject opens when it is a tie or thing of the user's ("My brother", "The
+user's book club") or one named by its noun alone ("The club")."""
+_MINE: Final = re.compile(r"\W*(?:(?:so|and|but|then)\s+)?(?:my|our|the\s+user['’]s)\s+$",
+                          re.IGNORECASE)
+"""All a clause holds before a "previous" or "former" one of the user's ("My " of "My former
+employer was Northgate Freight.")."""
+_PRIOR_WAS: Final = re.compile(
+    r"\s+(?P<noun>(?-i:[a-z][\w'’-]*|[A-Z]{2,}s?)(?:\s+(?-i:[a-z][\w'’-]*|[A-Z]{2,}s?))?)"
+    r"\s*,?\s*(?:(?:is|are|was|were)\s+)?(?:the\s+)?(?=(?-i:[A-Z0-9]))", re.IGNORECASE)
+"""What follows "previous" or "former" when the clause names what that one was, up to the value:
+its noun, then "was" or the value set beside it (" employer was " of "My former employer was
+Northgate Freight.", " boss " of "My former boss Quentin Hale ...", " GP " of "My former GP Dr.
+Varga ..."), never another word ("My former colleague works at ...", "My previous flat was
+near ..."). A noun with a word opening a qualifier (`_QUALIFIERS`: "manager at" of "My former
+manager at Northgate Freight retired.") names no value (`_ended_parts`)."""
+_PAST_MINE: Final = re.compile(
+    r"\s*,\s*(?:my|our)\s+(?![\w-]+['’]s\b)(?P<noun>(?:[a-z'’-]+\s+){0,3}?)(?:was|were)\s+"
+    r"(?:the\s+)?(?=(?-i:[A-Z0-9]))", re.IGNORECASE)
+"""One of the user's named, after "Previously," or "In the past,", as what it was, up to the
+value (", my gym was " of "In the past, my gym was Ironworks."): the user's previous one, never
+another's ("In the past, my sister's flat was ...") nor where it was ("In the past, my gym was
+next to ...")."""
+_RUN_WORD: Final = r"[A-Z0-9](?:[\w&@+'’-]|\.(?=\w))*"
+_NAMED_RUN: Final = re.compile(
+    rf"(?:(?:Dr|Mr|Mrs|Ms|Mx|Prof|St|Mt)\.?[ \t]+)?{_RUN_WORD}"
+    rf"(?:[ \t]+(?:(?:of|the|de|du|da|van|von|la|le|del|&)[ \t]+)*{_RUN_WORD})*")
+"""A name, number or code a clause names one as: capitalized words or digits, with a title
+before them and "of", "the" or "&" between them ("Northgate Freight", "Dr. Varga", "Bank of
+Leeds", "9 Ravel Close", "07700 900 552"), never two names "and" joins."""
+_VERBS: Final = frozenset({
+    "no", "not", "is", "are", "was", "were", "has", "have", "had", "does", "do", "did",
+    "doesn't", "don't", "didn't", "isn't", "aren't", "wasn't", "used", "stopped", "quit",
+    "left", "moved", "relocated", "switched", "changed", "transferred", "will", "would", "can",
+    "now",
+    "still", "also", "just", "never", "got", "became", "previously", "formerly",
+})
+"""Words that end a clause's subject: an auxiliary, a negation or a verb of change."""
+_SUBJECT_ENDS: Final = frozenset({
+    *_VERBS, "the", "a", "an", "at", "in", "on", "of", "for", "with", "from", "to", "near",
+    "by", "around", "about", "into", "onto", "over", "under", "after", "before", "since",
+    "during", "and", "or", "but", "so", "then", "who", "which", "that", "whose", "where",
+    "when", "there", "here", "these", "those", "this", "it", "its", "my", "our", "his", "her",
+    "their", "i", "we", "he", "she", "they", "you",
+})
+"""Words that end a clause's subject besides `_VERBS`: a preposition or another function word
+("at" of "The user's appointment at Saint Elwin Hospital is cancelled.")."""
+_SUBJECT_VERBS: Final = frozenset({
+    "live", "work", "meet", "play", "go", "attend", "teach", "train", "study", "drive", "own",
+    "use", "take", "visit", "run", "sing", "swim", "rent", "stay", "coach", "volunteer",
+    "rehearse", "practice", "practise", "belong", "come", "commute", "shop", "like", "love",
+    "prefer", "need", "want", "sell", "buy", "make", "keep", "see", "call", "help", "manage",
+    "lead", "write", "read", "get", "leave", "move",
+})
+"""Verbs that end a subject of more than one word ("live" of "The user's parents live in
+...")."""
+_PLAIN: Final = frozenset({
+    "old", "older", "oldest", "elder", "eldest", "young", "younger", "youngest", "little",
+    "big", "baby", "twin", "new", "current", "previous", "former", "ex", "late",
+})
+"""Words of a subject that tell nothing of which one it is ("older" of "My older brother",
+"former" of "My former boss")."""
+_KIN: Final = MappingProxyType({
+    "dad": "father", "daddy": "father", "papa": "father", "pa": "father", "pop": "father",
+    "mom": "mother", "mum": "mother", "mommy": "mother", "mummy": "mother", "mama": "mother",
+    "ma": "mother", "hubby": "husband", "wifey": "wife", "grandma": "grandmother",
+    "granny": "grandmother", "nana": "grandmother", "grandpa": "grandfather",
+    "granddad": "grandfather", "grandad": "grandfather", "bro": "brother", "sis": "sister",
+    "kids": "children", "kid": "child",
+})
+"""Kin words by the word statements name their tie with ("dad" as "father", "kids" as
+"children")."""
+_BARE_KIN: Final = re.compile(
+    r"\W*(?:(?:so|and|but|then)\s+)?(?=(?:"
+    + "|".join(sorted({*_KIN, *_KIN.values()} - {"kids", "kid", "children", "child"},
+                      key=len, reverse=True))
+    + r")(?:['’]s)?\b(?![ \t]+(?-i:[A-Z])))", re.IGNORECASE)
+"""A clause opening with a kin word alone, as a name: "Mom no longer lives in Fenwick.", never
+one opening a name ("Mother Teresa", "Father Michael")."""
+_QUALIFIERS: Final = frozenset({
+    "at", "in", "on", "of", "for", "with", "from", "to", "near", "by", "around", "about",
+    "into", "onto", "over", "under", "after", "before", "since", "during",
+})
+"""Words that open a qualifier after a subject ("from" of "The children from my street ...",
+"in" of "My sister in law ..."): it names another one, or one of several."""
+_TRIP: Final = (
+    r"breakfast|brunch|lunch|lunchtime|dinner|supper|coffee|drinks|work|school|class|"
+    r"practice|training|rehearsal|church|mass|the\s+(?:meeting|checkup|appointment|party|show|"
+    r"game|match|concert|movie|service|session|shift|day|night|weekend|airport|station|"
+    r"conference)|my\s+(?:shift|workout|appointment|checkup|lesson|class)")
+"""What one goes out for, or comes back from, in a day ("lunch", "the checkup")."""
+_GONE_OUT: Final = re.compile(
+    rf"\s+(?:(?:after|before)\s+(?:{_TRIP}|noon|midnight|dawn|dusk|sunrise|sunset)\b"
+    rf"|for\s+(?:{_TRIP}|a\s+(?:walk|run|meeting|conference|trip|checkup|break)|"
+    rf"an\s+(?:appointment|errand|hour)|home|errands)\b"
+    rf"|with\b"
+    rf"|at\s+(?:noon|night|midnight|lunch(?:time)?|dinnertime|dawn|dusk|sunrise|sunset|"
+    rf"\d{{1,2}}(?::\d{{2}})?\s*(?:am|pm|a\.m\.|p\.m\.|o['’]clock)|\d{{1,2}}:\d{{2}}|"
+    rf"(?:[1-9]|1[0-2])\b(?![:.]?\d))"
+    rf"|(?:early|late)\b(?!\s+(?:last|this|next|in|on|that)\b)"
+    rf"|(?:this\s+(?:morning|afternoon|evening)|tonight|today)\b)", re.IGNORECASE)
+"""A time of day or an errand after "left X" that makes it a trip out, no change: "We left the
+Harbour Hotel after breakfast.", "I left the office early.", "... at 6pm", "... at noon",
+"... with a prescription", "... for lunch". The judge reads any other leaving ("after six
+years", "late last night"): the rule takes none (`_ended_kinds`)."""
+
+
+type _Subject = tuple[str, tuple[str, ...]]
+"""Whom a clause is about (`_subject_split`): ``("user", ())``, one of the user's (``"mine"``:
+"My older brother" as ``("mine", ("brother",))``) or one named by its noun alone (``"the"``:
+"The club" as ``("the", ("club",))``), with the words that name it."""
+
+
+def _kin(word: str) -> str:
+    """A kin word as the word statements name its tie with (`_KIN`: "dad's" as "father's"); any
+    other word as it is."""
+    base, mark = (word[:-2], "'s") if word.endswith(("'s", "’s")) else (word, "")
+    return _KIN.get(base, base) + mark
+
+
+@functools.lru_cache(maxsize=4096)
+def _subject_split(clause: str) -> tuple[_Subject | None, int]:
+    """Whom a clause is about and where its subject ends: the user when its subject is the
+    user (`_EN_USER`), else one of the user's or one named by its noun alone (`_OWNER`), by its
+    words up to the first verb, preposition or other function word (`_VERBS`,
+    `_SUBJECT_ENDS`, `_SUBJECT_VERBS`: "appointment" of "The user's appointment at Saint Elwin
+    Hospital ..."), without the words that tell nothing of which one it is (`_PLAIN`), a kin
+    word as statements name its tie (`_KIN`: "My dad" as "father", and "Mom" alone as
+    "mother", `_BARE_KIN`); "The user's sister's dentist" is ``("mine", ("sister's",
+    "dentist"))``. None for any other subject ("Tom", "Dr. Lee"), and for one a qualifier
+    follows (`_QUALIFIERS`: "The children from my street ...", "My sister in law ...")."""
+    user = _EN_USER.match(clause)
+    if user is not None:
+        return ("user", ()), user.end()
+    opening = _OWNER.match(clause)
+    kin = None if opening is not None else _BARE_KIN.match(clause)
+    if opening is None and kin is None:
+        return None, 0
+    start = opening.end() if opening is not None else kin.end() if kin is not None else 0
+    words: list[str] = []
+    seen = False
+    qualified = False
+    end = start
+    for match in re.finditer(r"\S+", clause[start:]):
+        stripped = match.group().strip(",.;:!?\"()")
+        folded = stripped.casefold()
+        # The kin word a clause opens with names its tie as a name would ("Mom").
+        word = folded if not seen and kin is not None else stripped
+        if (folded in _VERBS or folded in _SUBJECT_ENDS
+                or not re.fullmatch(r"[a-z][a-z'’-]*", word)
+                or (seen and folded not in _PLAIN and (
+                    re.search(r"(?:ed|[^s'’u]s)$", folded) is not None
+                    or folded in _SUBJECT_VERBS))):
+            qualified = folded in _QUALIFIERS
+            break
+        seen = True
+        end = start + match.end()
+        if folded not in _PLAIN:
+            words.append(_kin(folded))
+        if stripped != match.group():
+            break
+    if not words:
+        return None, start
+    if qualified:
+        return None, end
+    return ("the" if opening is not None and opening["owner"].casefold() == "the" else "mine",
+            tuple(words)), end
+
+
+def _subject(clause: str) -> _Subject | None:
+    """Whom a clause is about (`_subject_split`)."""
+    return _subject_split(clause)[0]
+
+
+def _same_subject(clause: _Subject | None, fact: _Subject | None) -> bool:
+    """Whether a clause is about whom a forgotten fact's statement is about (`_subject`): the
+    user in both, or one of the user's named alike in both ("My older brother" and "The user's
+    brother", "My dad" and "The user's father"), one word of it standing for the whole ("my
+    club" for "the user's book club"), or one named by its noun alone ("The club" for "the
+    user's book club", "The book club" too). One of another's is the same only named alike in
+    full ("My sister's dentist" is no "dentist" of the user's), and "The chess club" no "book
+    club"."""
+    if clause is None or fact is None:
+        return False
+    if "user" in (clause[0], fact[0]):
+        return clause[0] == fact[0]
+    words, own = clause[1], fact[1]
+    if any(word.endswith("'s") for word in (*words, *own)):
+        return words == own
+    if clause[0] == "the":
+        return words in (own, own[-1:])
+    return words == own or words == own[-1:] or own == words[-1:]
+
+
+@dataclass(frozen=True)
+class _FactView:
+    """What the rule reads of a forgotten fact's statement or sentence (`_fact_view`)."""
+
+    subject: _Subject | None
+    """Whom it is about (`_subject_split`)."""
+    predicate: frozenset[str]
+    """What it says of its subject: the stems of the words after it (`_predicate`)."""
+    held: tuple[str, ...]
+    """The places and times it holds at (`_own_values` leaves them out: `_held_at`)."""
+    values: tuple[str, ...] = ()
+    """Its names, values, places and times, each without its title (`_untitled`)."""
+
+    @property
+    def tie(self) -> bool:
+        """Whether it tells what one of the user's ties or things does or holds ("The user's
+        sister works at Ruijin Hospital."), more than who or what that one is ("The user's
+        dentist is Dr. Lee.")."""
+        return self.subject is not None and self.subject[0] == "mine" and bool(self.predicate)
+
+
+@functools.lru_cache(maxsize=256)
+def _fact_view(fact: str) -> _FactView:
+    """What the rule reads of a forgotten fact's statement or sentence (`_FactView`), its gloss
+    in parentheses left out."""
+    plain = _GLOSSED.sub(" ", fact)
+    subject, end = _subject_split(plain)
+    values = tuple(run for found in forgotten_values(plain, [plain])
+                   if (run := _untitled(found)) and run.casefold() not in _NOT_VALUES)
+    held = tuple(run for run in values if not _own_values(plain, [run]))
+    return _FactView(subject, frozenset(_predicate(plain[end:])), held, values)
+
+
+def _tied(text: str, at: int, view: _FactView) -> bool:
+    """Whether the clause of ``text`` holding position ``at`` is about the one of the user's a
+    forgotten fact's statement is about (`_same_subject`): "My brother no longer works at
+    Thistledown Dairy." beside a forgotten "The user's brother works at Thistledown Dairy.".
+    "My sister no longer works there" is no fact of the user's brother, nor "The user's
+    appointment at Saint Elwin Hospital is cancelled." one of the user's sister working
+    there."""
+    return view.subject is not None and view.subject[0] == "mine" and _same_subject(
+        _subject(_clause_at(text, at)), view.subject)
+
+
+_BEING: Final = frozenset({"go", "goes", "going", "went", "gone"})
+"""Words that say only that one is somewhere ("My son no longer goes to ...")."""
+
+
+def _does_of(text: str, at: int, high: int, view: _FactView) -> bool:
+    """Whether the clause of ``text`` holding position ``at``, up to ``high``, says what a
+    forgotten fact says of its subject (`_predicate`), the words saying it ended or held
+    (`_VERBS`: "stopped", "quit", "isn't") and that one is somewhere (`_BEING`) aside: "My dad
+    stopped volunteering at ..." beside "The user's dad volunteers at ...", "My bro quit ..."
+    and "My father isn't at ... any more" beside "The user's brother works at ...", never "My
+    mum no longer lives near ..." beside "The user's mother works at ...". A move away says
+    where its subject lived too (`_moving`)."""
+    if not view.predicate:
+        return True
+    start = len(text) - len(_clause_at(text, at))
+    _, end = _subject_split(text[start:])
+    words = [word for word in re.findall(r"\b[a-z][a-z'’-]*", text[start + end:high])
+             if word not in _STOPS]
+    said = {_stem(word) for word in words if word not in _VERBS and word not in _BEING}
+    if {_stem(word) for word in words} & _MOVES:
+        said |= _DWELLING
+    return not said or bool(view.predicate & said)
+
+
+def _says_of(text: str, at: int, high: int, view: _FactView) -> bool:
+    """Whether the clause of ``text`` holding position ``at``, up to ``high``, says what a
+    forgotten fact says of its subject (`_predicate`): "Previously, I lived on Marlowe Street."
+    beside a forgotten "The user lived on Marlowe Street.", never "I used to visit Ruijin
+    Hospital with my mum." beside "The user works at Ruijin Hospital.". A fact that says only
+    who or what its subject is ("The user's boss is Quentin Hale."), and a clause that says
+    only where or what its subject was ("I used to be at Ruijin Hospital."), say nothing
+    else."""
+    if not view.predicate:
+        return True
+    start = len(text) - len(_clause_at(text, at))
+    _, end = _subject_split(text[start:])
+    said = _moving(_predicate(text[start + end:high]))
+    return not said or bool(view.predicate & said)
+
+
+_MOVES: Final = frozenset({"mov", "relocat", "left"})
+"""The stems of moving away (`_predicate`): "moved", "relocated", "left"."""
+_DWELLING: Final = frozenset({"liv", "stay", "resid"})
+"""The stems of living somewhere (`_predicate`): "lives", "stayed", "resides"."""
+
+
+def _moving(said: set[str]) -> set[str]:
+    """What a clause says of its subject (`_predicate`), a move away from a place saying where
+    its subject lived too: "moved from Leeds" ends "lives in Leeds"."""
+    return said | _DWELLING if said & _MOVES else said
+
+
+_LEFT_LEAD: Final = re.compile(
+    r"\s*(?:from|out\s+of|从)\s*(?:(?:the|a|an)\s+)?(?:\d+\w*\s+)?", re.IGNORECASE)
+"""How a part naming a place moved away from opens, up to the place: "from ", "out of the ",
+"out of 31 " of "out of 31 Birch Row", "从"."""
+_MOVED_FROM: Final = re.compile(r"moved\s+(?:away\s+)?from\b", re.IGNORECASE)
+"""A move away told as "moved from" or "moved away from"."""
+
+
+def _names_left(part: str, values: Sequence[str]) -> bool:
+    """Whether a part naming a place moved away from (`_EN_ENDED`'s ``left``, `_HAN_ENDED`'s
+    ``quit``) names one of ``values`` itself: that value comes right after "from", "out of" or
+    "从" (an article or a house number between), and nothing after it but a clause mark or a
+    word that says nothing of what it is (`_STOPS`, `_SUBJECT_ENDS`: "in March", "last year").
+    "from Leeds" and "out of 31 Birch Row in May" name "Leeds" and "Birch Row"; "out of the
+    Leeds office", "from a flat in Leeds" and "out of Leeds's old town" name another place."""
+    lead = _LEFT_LEAD.match(part)
+    if lead is None:
+        return False
+    rest = part[lead.end():]
+    for value in values:
+        named = re.match(rf"{_PLACE_TITLE}{re.escape(value)}", rest, re.IGNORECASE)
+        if named is None:
+            continue
+        after = rest[named.end():]
+        word = re.match(r"\s+([a-z][a-z'’-]*)\b", after, re.IGNORECASE)
+        if not after.strip() or re.match(r"\s*[.,;:!?)。，；]", after) or (
+                word is not None and word[1].casefold() in _STOPS | _SUBJECT_ENDS):
+            return True
+    return False
+
+
+_THEIR: Final = re.compile(r"(?:his|her|their)\s+", re.IGNORECASE)
+"""A thing named as someone's by a pronoun ("her dentist", "their gym")."""
+
+
+def _the_user(text: str, at: int) -> bool:
+    """Whether the clause of ``text`` holding position ``at`` has "the user" as its subject
+    (`_EN_USER`), as a statement names the user: "his", "her" or "their" there is the user's."""
+    found = _EN_USER.match(_clause_at(text, at))
+    return found is not None and found.group().casefold().endswith("user")
+
+
+def _object_subject(words: str, *, user: bool = False) -> _Subject | None:
+    """Whom the object of a change is about, as a subject (`_subject_split`): "my shift" as
+    ``("mine", ("shift",))``; a bare noun as one named by its noun alone, its plural's "s"
+    left out ("gyms" as ``("the", ("gym",))``). A thing named with "his", "her" or "their"
+    ("Mum changed her dentist ...") is another's, None, but in a clause about "the user"
+    (``user``: "The user changed their dentist ...")."""
+    pronoun = _THEIR.match(words)
+    if pronoun is not None:
+        if not user:
+            return None
+        words = f"my {words[pronoun.end():]}"
+    subject = _subject(f"{words} was")
+    if subject is not None:
+        return subject
+    noun = words.casefold().split()[-1]
+    noun = noun[:-2] if noun.endswith(("ches", "shes", "sses", "xes")) else (
+        noun[:-1] if noun.endswith("s") and not noun.endswith("ss") else noun)
+    return "the", (noun,)
+
+
+def _apposed(text: str, low: int) -> int:
+    """Where the value of a clause naming it as no longer holding starts, when the clause holds
+    nothing before its ending words but follows a value set off by commas ("5521" of "My old PIN,
+    5521, no longer works."): at that value; else at ``low``."""
+    if low < 1 or text[low - 1] != ",":
+        return low
+    start = len(text) - len(_clause_at(text, low - 1))
+    if start < 2 or text[start - 1] != "," or not text[start:low - 1].strip():
+        return low
+    return start
+
+
+type _EndedPart = tuple[int, int, bool, str, _Subject | None]
+"""A part of a text naming a value as no longer the case (`_ended_parts`): its range, whether
+the text alone gives it as the user's own, its kind and, for a change of a thing a clause
+names after its verb, whom that thing is about."""
+
+
+def _named_as(text: str, at: int, noun: str) -> list[_EndedPart]:
+    """The value a clause names the user's previous one (``noun``) as, from ``at``
+    (`_NAMED_RUN`: "Northgate Freight" of "My former employer was Northgate Freight.", "Quentin
+    Hale" of "My former boss Quentin Hale now works at ..."), as a part of the user's own about
+    that one (`_mine_noun`); none for a value told as another's ("Ruijin Hospital's" of
+    "Previously, my roommate was Ruijin Hospital's head nurse.", "Ironworks'")."""
+    run = _NAMED_RUN.match(text, at)
+    if run is None or any(word.endswith(("'s", "’s", "'", "’")) for word in run.group().split()):
+        return []
+    return [(run.start(), run.end(), True, "", _mine_noun(noun))]
+
+
+def _mine_noun(noun: str) -> _Subject | None:
+    """Whom the user's one a clause names by ``noun`` is about, as a subject ("employer" as
+    ``("mine", ("employer",))``, `_subject_split`), the words saying it no longer holds left
+    out ("local" of "local anymore")."""
+    return _subject(f"my {_ANY_MORE.split(noun)[0].strip()} was")
+
+
+_ANY_MORE: Final = re.compile(r"\bany(?:\s?more|\s+longer)\b", re.IGNORECASE)
+""""anymore", "any more" or "any longer"."""
+
+
+@functools.lru_cache(maxsize=8192)
+def _ended_parts(text: str) -> tuple[_EndedPart, ...]:
+    """The parts of a text that name a value as no longer the case, whoever's they are
+    (`_EN_ENDED`, `_EN_VOID`, `_HAN_ENDED`, `_han_void`, `_HAN_NOT_MINE`), each with whether the
+    text alone gives it as the user's own, its kind and whom a change's object is about. The
+    user's own: the value the user's previous or former one is named as, alone (`_PRIOR_WAS`,
+    `_PAST_MINE`, `_named_as`: "Northgate Freight" of "My former employer was Northgate
+    Freight.", "Ironworks" of "In the past, my gym was Ironworks.", none of "My former
+    colleague works at ..."), the words naming one said to be no longer the user's ("Dr.
+    Vantreese" of "Dr. Vantreese is no longer my dentist", "李医生不再是我的" of "李医生不再是我的
+    牙医了") or a Chinese clause naming the old value itself ("旧的 818256 不用了"); its
+    clause's other words are read as any other part's. The kind is ``"used"`` for a part
+    saying what held before after "used to", "previously" or "formerly" (`_EN_ENDED`),
+    ``"past"`` for a clause opening with "Previously," "In the past," or "Until recently,"
+    (`_EN_ENDED_MORE`), ``"voided"`` for an English clause naming a value before
+    the words saying it no longer holds ("1745 is no longer valid", with a value set off by
+    commas before them: `_apposed`), ``"left"`` for leaving a place ("I left Ruijin
+    Hospital.", "I left Ruijin Hospital after six years."), ``"moved"`` for moving away from a
+    place told as "moved from" or "moved away from" (`_MOVED_FROM`), ``"moved out"`` for any
+    other move away ("moved out of", "moved back from", "relocated from"), ``"object"`` for a
+    change of a thing its clause names after the verb ("I changed my PIN from 5521 to 7730"),
+    ``"void"`` for a Chinese clause naming a value before the words ending it, ``"quit"`` for
+    the place a Chinese clause tells the user resigned from ("从华美医院"), ``"change"``
+    for what a Chinese clause telling what a value changed to names ahead of its verb (a code
+    there is whole, never the last characters of another: "5530" of "车位号5530换成了15530" is
+    no form of 15530; none of someone else's thing, `_HAN_THEIRS`), else empty. Leaving with a
+    time of day or on an errand ("left the hotel after breakfast", `_GONE_OUT`) is no
+    change."""
+    parts: list[_EndedPart] = []
+    if _ENDED_WORDS.search(text):
+        for match in _EN_ENDED.finditer(text):
+            group = next((name for name in ("gone", "left") if match[name] is not None), None)
+            low, high = match.span(group) if group is not None else match.span()
+            kind = ("used" if match["before"] is not None
+                    else "moved" if match["left"] is not None
+                    and _MOVED_FROM.match(text, match.start()) else "")
+            parts.append((low, high, False, kind, None))
+            start = len(text) - len(_clause_at(text, low))
+            if match["prior"] is not None and _MINE.fullmatch(text[start:low]) and (
+                    named := _PRIOR_WAS.match(text, match.end("prior"))) is not None and not (
+                    _QUALIFIERS.intersection(named["noun"].casefold().split())):
+                parts += _named_as(text, named.end(), named["noun"])
+        for match in _EN_ENDED_MORE.finditer(text):
+            if (match["went"] is not None and _GONE_OUT.match(text, match.end())) or (
+                    match["left"] is not None and _MOVED_FROM.match(text, match.start())):
+                continue
+            group = next((name for name in ("left", "moving") if match[name] is not None), None)
+            low, high = match.span(group) if group is not None else match.span()
+            kind = ("past" if match["past"] is not None
+                    else "left" if match["went"] is not None
+                    else "moved out" if match["left"] is not None else "object")
+            parts.append((low, high, False, kind, None if match["object"] is None
+                          else _object_subject(match["object"], user=_the_user(text, low))))
+            if match["past"] is not None and (
+                    named := _PAST_MINE.match(text, match.end("past"))) is not None:
+                parts += _named_as(text, named.end(), named["noun"])
+    if _VOID_WORDS.search(text):
+        for match in _EN_VOID.finditer(text):
+            named = bool(text[match.start():match.start("ends")].strip())
+            low = match.start() if named else _apposed(text, match.start())
+            if match["mine"] is None and match["ours"] is None:
+                parts.append((low, match.end(), False, "voided", None))
+            else:
+                # One said to be no longer the user's: the words that name it, about the one
+                # of the user's the words after "my" name.
+                noun = _mine_noun(text[match.end("mine" if match["mine"] is not None
+                                                 else "ours"):match.end()])
+                if named:
+                    parts.append((low, match.start("ends"), True, "voided", noun))
+                elif low != match.start():
+                    parts.append((low, match.start() - 1, True, "voided", noun))
+    if not _HAN_RUN.search(text):
+        return tuple(parts)
+    parts += [(*match.span(), False, "change" if match["change"] is not None
+               else "quit" if match["quit"] is not None else "", None)
+              for match in _HAN_ENDED.finditer(text)
+              if match["change"] is None or not _HAN_THEIRS.search(match["change"])]
+    parts += [(low, high, old, "void", None) for low, high, old in _han_void(text)]
+    parts += [(match.start("lead"), match.end(), True, "", None)
+              for match in _HAN_NOT_MINE.finditer(text)]
+    return tuple(parts)
+
+
+def _mine_for(about: _Subject | None, view: _FactView | None) -> bool:
+    """Whether a part a text gives as the user's own, about ``about`` (`_mine_noun`), is the
+    user's own beside a forgotten fact (``view``): beside one about the user or whom it names
+    (`_same_subject`: "My previous dentist was Dr. Lee." beside "The user's dentist is Dr.
+    Lee."), and beside one about another one of the user's only when that fact tells no doing
+    of a tie (`_FactView.tie`), names no one else's thing and is about the one the part names
+    by its noun, if it names one: never "My former employer was Northgate Freight." beside
+    "The user's sister works at Northgate Freight.", nor "Dr. Lee is no longer my dentist."
+    beside "The user's mother's dentist is Dr. Lee.", nor "My former coach, Dr. Lee, ..."
+    beside "The user's dentist is Dr. Lee."."""
+    if view is None or view.subject is None or view.subject[0] == "user" or (
+            about is not None and _same_subject(about, view.subject)):
+        return True
+    return (about is None or about[1][-1] in view.subject[1]) and not view.tie and not any(
+        word.endswith(("'s", "’s")) for word in view.subject[1])
+
+
+_PLAIN_KINDS: Final = frozenset({"", "moved", "used"})
+"""The kinds of the parts a plain ending word opens (`_EN_ENDED`, `_HAN_ENDED`: "no longer",
+"stopped", "moved from", "used to", "previous", "从...搬"): in a clause whose subject is the
+user, they name their values as the user's own, whatever fact they are read against."""
+
+
+def _ended_kinds(text: str, fact: str | None = None, *, loose: bool = False,
+                 ) -> list[tuple[int, int, bool, str]]:
+    """The ranges of a text's parts that name a value as no longer the case (`_ended_parts`),
+    each with whether its clause is the user's own and its kind. The user's own: one the text
+    gives as the user's own, beside a fact it may tell (`_mine_for`: never "My former employer
+    was Northgate Freight." beside "The user's sister works at Northgate Freight."), one whose
+    subject is the user (`_users`; for a plain ending word,
+    `_PLAIN_KINDS`, read from any period too: `_users_from_any_stop`), or one about the one of
+    the user's a forgotten ``fact`` is about (`_tied`) that says what the fact says of that one
+    (`_does_of`: never "My mum no longer lives near ..." beside "The user's mother works at
+    ..."). A clause opening with "Previously," or "In the past," (``"past"``) whose subject is
+    the user is the user's own only for a fact telling the user's own doing, never one telling
+    what one of the user's ties or things does or holds (`_FactView.tie`: "Previously, I worked
+    at Ruijin Hospital." beside "The user's sister works at Ruijin Hospital."), and only when it
+    says what the fact says of its subject (`_says_of`). A change of a thing named after its
+    verb is the user's own when that thing is
+    whom the fact is about ("The coach moved my lesson from Mondays to Fridays." beside "The
+    user's lesson is on Mondays."), one named by its noun alone ("gyms", "the class") only in
+    a clause whose subject is the user or whom the fact is about ("I switched gyms from ...",
+    never "My sister switched gyms from ..."), and never another's ("Mum changed her dentist
+    from ...", `_object_subject`). A move away told otherwise than "moved from" (``"moved
+    out"``: "We moved out of 31 Birch Row in May.") and a place resigned from (``"quit"``:
+    "我从华美医院辞职了") are the user's own only when they name a value of the fact itself
+    (`_names_left`, never "moved out of the Leeds office" beside "The user lives in Leeds.",
+    nor "我从华美医院下班后辞掉了家教"). Leaving ("I left Ruijin Hospital after six years.", "I left
+    Ruijin Hospital late last night.") is never the user's own, and an English clause naming a
+    value as no longer holding ("the Ruijin Hospital pharmacy is closed on Sundays") is the
+    user's own only as the text gives it ("is no longer my dentist"): the judge reads the rest
+    of them. With ``loose`` (what the judge is asked about, `_shared_values`), every clause
+    whose subject is the user is the user's own, and so is every clause naming a value as no
+    longer holding. "Tom stopped playing at the Xuhui club" tells nothing of the user. A part
+    of `_MORE_KINDS` that is not the user's own is left out, so that no number, code or e-mail
+    address it shows counts, but a clause naming a value as no longer holding that names it as
+    the user's thing the fact names (`_own_thing`: "so 1745 is no longer valid", never "Bus
+    305 was cancelled") and a change of a thing of the user's the fact names (`_own_object`:
+    "I changed my PIN from 5521 to 7730"); with ``loose``, one that shows no name of the
+    fact's is left out, but those and a change of the thing the fact is about. A Chinese clause
+    naming a value before the words that void it is left out when it names no value of the
+    fact's as the fact's thing (`_han_void_held`: "我的旧公交卡1745作废了" beside a forgotten
+    "用户的门禁密码是1745。")."""
+    view = None if fact is None else _fact_view(fact)
+    found: list[tuple[int, int, bool, str]] = []
+    for low, high, mine, kind, about in _ended_parts(text):
+        held = False
+        if mine:
+            own = held = loose or _mine_for(about, view)
+        elif kind == "void":
+            own, held = False, True
+        elif kind == "voided":
+            own = loose
+        elif kind == "object":
+            held = (view is not None and about is not None
+                    and _same_subject(about, view.subject)
+                    and (about[0] != "the" or _users(text, low) or _same_subject(
+                        _subject(_clause_at(text, low)), view.subject)))
+            own = held or (loose and _users(text, low))
+        else:
+            user = _users(text, low)
+            if kind in _PLAIN_KINDS:
+                # A plain ending word in a clause whose subject is the user names the user's.
+                user = user or _users_from_any_stop(text, low)
+            elif user and not loose and view is not None:
+                user = not view.tie and (kind != "past" or _says_of(text, low, high, view))
+            own = user or (view is not None and _tied(text, low, view)
+                           and (loose or _does_of(text, low, high, view)))
+            if kind in ("moved out", "quit") and own and not loose and view is not None:
+                own = _names_left(text[low:high], view.values)
+            own = own and (loose or kind != "left")
+        if fact is not None and view is not None and kind in _MORE_KINDS and not held and (
+                _number_only(text[low:high], fact) if loose else not own) and not (
+                kind == "voided" and _own_thing(text, low, high, fact, view)) and not (
+                kind == "object" and _own_object(text, low, about, fact, view)):
+            # A number it shows is another's or another thing's: neither the rule nor the judge
+            # reads it ("Bus 305 was cancelled", "I changed my PIN from 4402 to 5530").
+            continue
+        if kind == "void" and fact is not None and not _han_void_held(text, low, high, [fact]):
+            # So with a Chinese clause voiding another thing's number ("我的旧公交卡1745作废了").
+            continue
+        found.append((low, high, own, kind))
+    return found
+
+
+def _ended_ranges(text: str, fact: str | None = None, *, loose: bool = False,
+                  ) -> list[tuple[int, int, bool]]:
+    """The ranges of a text's parts that name a value as no longer the case, each with whether
+    its clause is the user's own (`_ended_kinds`)."""
+    return [(low, high, own) for low, high, own, _ in _ended_kinds(text, fact, loose=loose)]
+
+
+_STOPS: Final = frozenset({
+    "the", "a", "an", "is", "are", "was", "were", "be", "been", "has", "have", "had", "do",
+    "does", "did", "in", "on", "at", "to", "of", "for", "with", "from", "by", "now", "not",
+    "no", "longer", "anymore", "any", "more", "user", "user's", "user’s", "my", "our", "i",
+    "we", "and", "but", "also", "still", "currently", "these", "days", "nowadays", "so",
+    "then", "there", "it", "its", "this", "that", "used", "previously", "formerly", "past",
+    "recently", "until", "ago", "last", "next", "year", "years", "month", "months", "week",
+    "weeks", "day", "today", "every", "each", "time", "times",
+})
+"""Words that say nothing of what a clause holds of its subject: function words and times."""
+
+
+def _stem(word: str) -> str:
+    """A word without its ending ("liv" of "lives", "lived", "living"; "class" of "classes")."""
+    for suffix in ("ing", "ed", "es", "s", "e"):
+        if word.endswith(suffix) and len(word) - len(suffix) >= 3 and not (
+                suffix == "s" and word.endswith("ss")):
+            return word[:-len(suffix)]
+    return word
+
+
+def _predicate(text: str) -> set[str]:
+    """The stems of a text's lower-case words that say what it holds of its subject (the
+    words after the subject, `_subject_split`): none of ``_STOPS`` ("liv" of "lives in
+    Xiamen.")."""
+    return {_stem(word) for word in re.findall(r"\b[a-z][a-z'’-]*", text)
+            if word not in _STOPS}
+
+
+_MORE_KINDS: Final = frozenset({"left", "moved out", "object", "past", "voided"})
+"""The kinds of the English parts besides a plain ending word's (`_EN_ENDED_MORE`, `_EN_VOID`):
+a number, code or e-mail address such a part shows counts only in one of the user's own, or of
+the user's thing a forgotten fact names (`_own_thing`)."""
+_NO_THINGS: Final = frozenset(_stem(word) for word in (*_STOPS, *_VERBS, *_PLAIN, "number",
+                                                       "numbers"))
+"""Words that name no thing: function words, verbs of being or ending, words telling which
+one."""
+_OLD_MARK: Final = re.compile(
+    r"\W*(?:(?:so|and|but|then)\s+)?(?:(?:my|our|the|the\s+user['’]s)\s+)?"
+    r"(?:old|previous|former)\b", re.IGNORECASE)
+"""A clause opening with an old mark of the user's ("the old" of "the old 365102 is cancelled",
+"My old" of "My old PIN 5521 no longer works")."""
+_THEIRS: Final = re.compile(
+    r"\W*(?:(?:so|and|but|then)\s+)?(?:(?:his|her|their|its|your)\b|"
+    r"(?:(?:Dr|Mr|Mrs|Ms|Mx|Prof)\.?\s+)?(?-i:[A-Z])[\w-]*['’]s\b)", re.IGNORECASE)
+"""A clause opening with someone else's thing ("Her old PIN", "Tom's locker", "Dr. Lee's old
+clinic phone")."""
+_OPENING: Final = re.compile(r"\W*(?:(?:so|and|but|then)\s+)?\W*", re.IGNORECASE)
+"""All a clause holds before a value that opens it ("so " of "so 1745 is no longer valid")."""
+
+
+def _number_only(part: str, fact: str) -> bool:
+    """Whether ``part`` shows no name of a forgotten fact's statement, a shorter one neither
+    (`_fact_values`): at most its numbers, codes and e-mail addresses."""
+    return not _fact_values(_GLOSSED.sub(" ", fact), part, shorter=True)
+
+
+def _thing_words(text: str) -> set[str]:
+    """The stems of the words of a text that may name a thing (`_NO_THINGS` aside, and the words
+    of an e-mail address): "door" and "cod" of "The user's door code is 4402."."""
+    words = re.findall(r"[a-z][a-z'’-]*", _EMAIL.sub(" ", text).casefold())
+    return {_stem(word.removesuffix("'s").removesuffix("’s")) for word in words} - _NO_THINGS
+
+
+def _fact_things(fact: str, view: _FactView) -> set[str]:
+    """The words naming a thing of a forgotten fact's (`_thing_words`) and the last word of whom
+    it is about ("number" of "The user's mother's phone number")."""
+    tail = {_stem(view.subject[1][-1].removesuffix("'s").removesuffix("’s"))} if (
+        view.subject is not None and view.subject[1]) else set[str]()
+    return _thing_words(fact) | tail
+
+
+def _names_thing(words: Sequence[str], fact: str, view: _FactView) -> bool:
+    """Whether the last of ``words`` (a thing's head noun: "card" of "My library card") is a
+    word naming a thing of a forgotten fact's (`_fact_things`)."""
+    if not words:
+        return False
+    return _stem(words[-1].casefold().removesuffix("'s").removesuffix("’s")) in _fact_things(
+        fact, view)
+
+
+def _own_thing(text: str, low: int, high: int, fact: str, view: _FactView) -> bool:
+    """Whether a clause naming a value as no longer holding (`_EN_VOID`: ``text`` from ``low``
+    to ``high``) names a number, code or e-mail address of a forgotten fact's as a thing of the
+    user's that the fact names. Never one of someone else's (`_THEIRS`, or a subject naming
+    another's than the fact's: "My sister's locker 305 was replaced", "My sister's card, 6622
+    8013, was cancelled") nor one after a word opening a qualifier (`_QUALIFIERS`: "The pass
+    for" an e-mail address "expired"); one that opens its clause ("so 1745 is no longer valid",
+    an e-mail address before "was deactivated"), one about the fact's subject (`_same_subject`:
+    "My old PIN 5521 no longer works"), one an old mark opens (`_OLD_MARK`: "the old 365102 is
+    cancelled"), or one right after a word naming a thing the fact names (`_names_thing`: "My
+    library card 4929118 has expired." beside a forgotten "The user's library card number is
+    4929118."); each only when every word before it that may name a thing names one the fact
+    names (`_thing_words`, `_fact_things`; for a value set off by commas, the words before
+    them: "My old PIN, 5521, no longer works"), and every word between it and the words
+    saying it no longer holds too. "Bus 305 was cancelled", "Gym class 305 was cancelled"
+    beside a gym locker and "The 2019 office party was cancelled" name none, nor do "My old
+    library card 4402 has expired", "The bike lock code 4402 no longer works", "My old bike
+    lock, 4402, no longer works" and "The old 4402 bus was retired" beside a forgotten "The
+    user's door code is 4402."."""
+    folded = text[low:high].casefold()
+    shown = [(at, at + len(value))
+             for value in _named_values([text[low:high]], fact, numbers=True, contrast=True)
+             if (at := folded.find(value.casefold())) >= 0]
+    if not shown:
+        return False
+    start = len(text) - len(_clause_at(text, low))
+    clauses = [text[start:]]
+    if start >= 2 and text[start - 1] == ",":
+        before = len(text) - len(_clause_at(text, start - 1))
+        clauses.append(text[before:start - 1])
+    held = set(view.subject[1]) if view.subject is not None else set[str]()
+    for clause in clauses:
+        subject = _subject(clause)
+        if _THEIRS.match(clause) or (subject is not None and any(
+                word.endswith(("'s", "’s")) and word not in held for word in subject[1])):
+            return False
+    first, last = min(shown)
+    lead = text[start:low + first]
+    if any(word in _QUALIFIERS for word in re.findall(r"[a-z]+", lead.casefold())) or not (
+            _OPENING.fullmatch(lead) or any(
+                _same_subject(_subject(clause), view.subject) or _OLD_MARK.match(clause)
+                for clause in clauses)
+            or _names_thing(re.findall(r"[A-Za-z][\w'’-]*", lead), fact, view)):
+        return False
+    named = clauses[1] if len(clauses) > 1 and not re.search(r"\w", lead) else lead
+    things = _fact_things(fact, view)
+    return _thing_words(named) <= things and _thing_words(
+        text[low + last:_void_ends(text).get(high, high)]) <= things
+
+
+@functools.lru_cache(maxsize=8192)
+def _void_ends(text: str) -> Mapping[int, int]:
+    """Where the words saying a value no longer holds start (`_EN_VOID`'s ``ends``), by where
+    the English clause naming that value ends."""
+    return MappingProxyType({match.end(): match.start("ends")
+                             for match in _EN_VOID.finditer(text)})
+
+
+def _own_object(text: str, at: int, about: _Subject | None, fact: str,
+                view: _FactView) -> bool:
+    """Whether a change of a thing its clause names after the verb (`_EN_ENDED_MORE`'s
+    ``object``, about ``about``, at ``at`` of ``text``) changes a thing of the user's that a
+    forgotten fact names, by its head noun (`_names_thing`): "my PIN" of "I changed my PIN from
+    5521 to 7730." beside a forgotten "The user's PIN is 5521.", never "my PIN" beside "The
+    user's door code is 4402." nor "my gym class" beside a gym locker, nor another's ("Mum
+    changed her PIN ...", "My sister switched PINs ...")."""
+    return about is not None and (about[0] != "the" or _users(text, at)) and _names_thing(
+        about[1], fact, view)
+
+
+def _held_at(text: str, fact: str) -> bool:
+    """Whether an English text names a place or a time a forgotten fact holds at as not, or no
+    longer, the case (`_held_values`)."""
+    return bool(_held_values(text, fact))
+
+
+def _held_values(text: str, fact: str, *, loose: bool = False) -> set[str]:
+    """The places and times a forgotten fact holds at ("in Xiamen", "on Mondays": no value of
+    its own, `_own_values`) that an English text names as not, or no longer, the case, in a
+    contrast or in the user's own part saying it ended (`_ended_kinds`, ``loose`` as there),
+    in a clause about the fact's own subject that says what the fact says of it
+    (`_same_subject`, `_predicate`, a move away saying where its subject lived: `_moving`): "I
+    live in Hangzhou now, not Xiamen." and "I moved from Xiamen to Hangzhou." beside a
+    forgotten "The user lives in Xiamen.", never "My sister lives in Fuzhou now, not Xiamen."
+    nor "I work in Fuzhou now, not Xiamen.". A move away says where its subject lived only of
+    the place it names itself (`_names_left`: never "I moved out of the Xiamen office." nor
+    "I moved from a flat in Xiamen to a house nearby."), but with ``loose``. A change of the
+    thing the fact is about names its time or place as one it left ("The coach moved my lesson
+    from Mondays to Fridays." beside "The user's lesson is on Mondays.")."""
+    view = _fact_view(fact)
+    if not view.held or view.subject is None:
+        return set()
+    parts = [(match.start(), match.start("value" if match["value"] else "lead"), match.end(),
+              "") for match in _EN_CONTRAST.finditer(text)]
+    parts += [(low, low, high, kind) for low, high, own, kind in _ended_kinds(
+        text, fact, loose=loose) if own]
+    if not parts or _mostly_own(text):
+        return set()
+    found: set[str] = set()
+    for at, low, high, kind in parts:
+        shown = {run for run in view.held if token_contained(run, text[low:high])}
+        if not shown:
+            continue
+        if kind == "object":
+            found |= shown
+            continue
+        start = len(text) - len(_clause_at(text, at))
+        subject, end = _subject_split(text[start:])
+        if not _same_subject(subject, view.subject):
+            continue
+        said = _predicate(text[start + end:high])
+        if not view.predicate or view.predicate & said:
+            found |= shown
+        elif view.predicate & _moving(said):
+            found |= {run for run in shown if loose or _names_left(text[low:high], [run])}
+    return found
+
+
+def _han_void(text: str) -> list[tuple[int, int, bool]]:
+    """The Chinese clauses of a text that name a value before the words saying it no longer
+    holds (`_HAN_VOID`), each with whether an old mark opens that value right before them
+    (`_HAN_OLD_VALUE`): such a part names the old value itself, a name too ("旧的 818256 不用
+    了", "老地址上海路18号已经不用了"). One without names a number, code or e-mail address alone
+    ("那个 6620 的密码已经失效了"), and one with neither names nothing ("妈妈说周末去西湖不用了",
+    "我在华美医院的停车卡过期了"): what is void there is another thing. One of someone else's
+    (`_HAN_THEIRS`: "我同事的旧工牌1745作废了") names none. Whether a number, code or e-mail
+    address one names is a forgotten fact's thing is read against that fact
+    (`_han_void_held`)."""
+    found: list[tuple[int, int, bool]] = []
+    for match in _HAN_VOID.finditer(text):
+        lead = match["lead"]
+        if _HAN_THEIRS.search(lead):
+            continue
+        old = _HAN_OLD_VALUE.search(lead)
+        if old is not None:
+            found.append((match.start("lead") + old.start(), match.end(), True))
+        elif _CODE_RUN.search(lead) is not None or _EMAIL.search(lead) is not None:
+            found.append((match.start(), match.end(), False))
+    return found
+
+
+@functools.lru_cache(maxsize=8192)
+def _han_thing(text: str, low: int, high: int, fact: str) -> bool:
+    """Whether a Chinese clause naming a value before the words saying it no longer holds
+    (`_han_void`: ``text`` from ``low`` to ``high``) names a value of a forgotten fact's as the
+    thing the fact names: a name of it (`_number_only`), or each number, code or e-mail
+    address of it the clause shows, right after an old mark alone (`_HAN_OLD_VALUE`, 的
+    aside: "旧的 818256 不用了") or right after a word whose last two characters the fact holds
+    ("密码" of "旧的门禁密码1745作废了" beside a forgotten "用户的门禁密码是1745。"); never
+    "我的旧公交卡1745作废了" nor "我的公交卡1745失效了" beside that fact."""
+    part = text[low:high]
+    if not _number_only(part, fact):
+        return True
+    folded = part.casefold()
+    for value in _named_values([part], fact, numbers=True, contrast=True):
+        if (at := folded.find(value.casefold())) < 0:
+            continue
+        lead = part[:at]
+        old = _HAN_OLD_VALUE.match(lead)
+        word = (lead[old.end("mark"):] if old is not None else lead).strip().strip("的").strip()
+        if word and word[-2:] not in fact:
+            return False
+    return True
+
+
+def _han_void_held(text: str, low: int, high: int, facts: Sequence[str]) -> bool:
+    """Whether a Chinese clause naming a value before the words saying it no longer holds
+    (`_han_void`: ``text`` from ``low`` to ``high``) names a value of one of ``facts`` (a
+    forgotten memory's statement or quotes) as that fact's thing (`_han_thing`)."""
+    return any(_han_thing(text, low, high, fact) for fact in facts)
+
+
+def _held_contrasts(text: str, facts: Sequence[str]) -> list[str]:
+    """The contrasts of a text (`_contrasts`) but its Chinese clauses naming an old value
+    before the words saying it no longer holds that name none of ``facts``' values as that
+    fact's thing (`_han_void_held`: "旧公交卡1745作废" of "我的旧公交卡1745作废了。" beside a
+    forgotten "用户的门禁密码是1745。")."""
+    found = list(_contrasts(text))
+    if not _HAN_RUN.search(text):
+        return found
+    drop: dict[str, int] = {}
+    for low, high, old in _han_void(text):
+        if old and not _han_void_held(text, low, high, facts):
+            drop[text[low:high]] = drop.get(text[low:high], 0) + 1
+    if not drop:
+        return found
+    kept: list[str] = []
+    for part in found:
+        if drop.get(part, 0) > 0:
+            drop[part] -= 1
+        else:
+            kept.append(part)
+    return kept
 
 
 def _contrast_parts(text: str) -> list[str]:
     """The parts of a text that name a value as not, or no longer, the case beside the one
-    that is: an English contrast's (`_EN_CONTRAST`) and a Chinese clause's from its contrast
-    word on (`_HAN_CONTRAST`)."""
-    return [*(match["value"] or match["lead"] for match in _EN_CONTRAST.finditer(text)),
-            *(match.group() for match in _HAN_CONTRAST.finditer(text))]
+    that is: an English contrast's (`_EN_CONTRAST`), a Chinese clause's from its contrast
+    word on (`_HAN_CONTRAST`) and a Chinese clause naming the old value itself before the
+    words saying it no longer holds (`_han_void`)."""
+    return list(_contrasts(text))
+
+
+@functools.lru_cache(maxsize=8192)
+def _contrasts(text: str) -> tuple[str, ...]:
+    """`_contrast_parts`, kept for the texts read again."""
+    english = tuple(match["value"] or match["lead"] for match in _EN_CONTRAST.finditer(text))
+    if not _HAN_RUN.search(text):
+        return english
+    return (*english, *(match.group() for match in _HAN_CONTRAST.finditer(text)),
+            *(text[low:high] for low, high, old in _han_void(text) if old))
+
+
+@functools.lru_cache(maxsize=8192)
+def _and_not(text: str) -> tuple[tuple[int, str], ...]:
+    """The "and not" and "but not" contrasts of a text (`_EN_CONTRAST`'s ``andnot``), each
+    with where it starts."""
+    return tuple((match.start(), match["value"]) for match in _EN_CONTRAST.finditer(text)
+                 if match["andnot"] is not None)
+
+
+def _ruled_contrasts(text: str, fact: str) -> list[str]:
+    """The contrasts of a text the rule reads against a forgotten fact (`_held_contrasts`): an
+    "and not" or "but not" one only in a clause about the fact's own subject (`_same_subject`:
+    "My flight is BA1170 now and not BA2490." beside a forgotten "The user's flight is
+    BA2490."; never "The user invited Tom and not Lisa." beside a forgotten "The user's sister
+    is Lisa."). The judge reads the others (`_shared_values`)."""
+    found = _held_contrasts(text, [fact])
+    for at, value in _and_not(text):
+        if not _same_subject(_subject(_clause_at(text, at)), _fact_view(fact).subject):
+            found.remove(value)
+    return found
+
+
+_LATIN_WORD: Final = re.compile(r"[A-Za-z]{2,}")
+"""A word written in Latin letters: a statement with one is written in them, its Han runs
+names ("The user works at 仁和医院.")."""
+_KIN_WORDS: Final = frozenset({
+    *_KIN, *_KIN.values(), "son", "daughter", "parents", "children", "kids", "family",
+    "cousin", "uncle", "aunt", "friend", "partner", "boss", "baby",
+})
+"""Words for one's people: no name a request asks to forget alone ("Mom")."""
+
+
+_ALONE: Final = frozenset({"the", "a", "an", "my", "our", "about", "of", "called", "named"})
+"""Words a request may name a name alone with ("about Halvorsen Shipping")."""
+_EN_ASKED: Final = re.compile(
+    r"\W*(?:(?:please|kindly|(?:can|could|would|will)\s+you|i\s+(?:want|need)\s+you\s+to|"
+    r"i(?:['’]d|\s+would)\s+like\s+you\s+to)[\s,]+)*"
+    r"(?:forget|delete|erase|remove)\s+(?:(?:all|everything|anything)\s+)?(?:about\s+)?"
+    r"(?P<object>.+?)(?:[\s,]+(?:please|pls|plz|thanks|thank\s+you))?[\s.!?]*$", re.IGNORECASE)
+"""An English request sentence and what it asks to forget ("Halvorsen Shipping" of "Can you
+forget Halvorsen Shipping?", "forget everything about Halvorsen Shipping, please")."""
+_ZH_ASKED: Final = re.compile(
+    r"\W*(?:请|麻烦|能不能|可以|你|帮我)*(?:把(?P<held>.+?)给?(?:忘掉|忘了|忘记|删掉|删除)"
+    r"|(?:忘掉|忘记|删掉|删除)(?P<object>.+?))(?:吧|了|啊|呀|呢)*\W*$")
+"""A Chinese request sentence and what it asks to forget ("华美医院" of "忘掉华美医院吧" and of
+"把华美医院忘了")."""
+
+
+def _request_names(asked: str, statements: Sequence[str]) -> list[str]:
+    """The names, codes and e-mail addresses a request's asked part names alone, with no other
+    word but an article or a title: its runs of capitalized Latin words but a title, a kin word
+    or a day ("Halvorsen Shipping", "Lee" of "Dr. Lee", never "Mom" or "Monday"), its numbers
+    and codes (`is_code`), its e-mail addresses, and its runs of Han characters that one of
+    ``statements`` written in Latin letters (`_LATIN_WORD`) shows as a name ("华美医院" beside
+    "The user works at 仁和医院, not 华美医院."), never a word ("工作"). A request telling a fact
+    ("I play badminton at a club in Xuhui.") names none alone. The words asking to forget
+    are no part of it: a request sentence is read by what it asks to forget (`_EN_ASKED`,
+    `_ZH_ASKED`: "Halvorsen Shipping" of "Can you forget Halvorsen Shipping?", "华美医院" of
+    "把华美医院忘了")."""
+    plain = _GLOSSED.sub(" ", asked)
+    if (sentence := _EN_ASKED.match(plain) or _ZH_ASKED.match(plain)) is not None:
+        plain = next(part for part in sentence.groups() if part is not None)
+    found = [run for value in forgotten_values(plain, [plain])
+             if (run := _untitled(value)) is not None
+             and len(run) >= (2 if _han(run) else 3)
+             and run.casefold() not in _KIN_WORDS
+             and run.casefold().removesuffix("s") not in _WHEN
+             and (not _han(run) or any(run in statement for statement in statements
+                                       if _LATIN_WORD.search(statement)))]
+    found += [code for code in _CODE_RUN.findall(plain) if is_code(code)]
+    found += _EMAIL.findall(plain)
+    rest = plain
+    for name in sorted(found, key=len, reverse=True):
+        rest = rest.replace(name, " ")
+    if any(word.casefold() not in _ALONE and not _TITLE.fullmatch(word)
+           for word in re.findall(r"[\w'’]+", rest)):
+        return []
+    return list(dict.fromkeys(found))
+
+
+def _named_ended(text: str, values: Sequence[str]) -> bool:
+    """Whether a text names one of ``values`` as not, or no longer, the case, in whoever's
+    clause (`_contrasts`, `_ended_parts`): "The user's dad is no longer with Halvorsen
+    Shipping." names "Halvorsen Shipping" so."""
+    parts = [*_contrasts(text), *(text[low:high] for low, high, *_ in _ended_parts(text))]
+    return any(_value_shown(value, part) for value in values for part in parts)
+
+
+def _old_parts(text: str) -> list[str]:
+    """The parts of a text that give a value as not, or no longer, the case: its contrasts
+    (`_contrast_parts`) and its parts saying a value ended (`_ended_ranges`)."""
+    return [part for part in (*_contrast_parts(text),
+                              *(text[low:high] for low, high, _ in _ended_ranges(text)))
+            if part.strip()]
 
 
 def _named_values(parts: Sequence[str], fact: str, *, numbers: bool = False,
-                  contrast: bool = False) -> set[str]:
+                  contrast: bool = False, shorter: bool = False) -> set[str]:
     """The names, values and numbers of a forgotten fact's statement that ``parts`` show: its
     own capitalized runs and runs of two or more Han characters outside a gloss in parentheses
     (`_own_values`), a name without its title (`_fact_values`: "Lee" of "Dr. Lee", never "Dr"),
@@ -1374,7 +2625,10 @@ def _named_values(parts: Sequence[str], fact: str, *, numbers: bool = False,
     addresses; with ``numbers``, only those numbers, codes and addresses. A number is no part
     of a longer one ("0471" of "020 7946 0471") nor of a date. With ``contrast`` (the parts
     are contrasts, or parts naming a value as ended), a code may be given by its last
-    characters ("not 7731" for "A7731")."""
+    characters ("not 7731" for "A7731"). With ``shorter``, a name may be given by its shorter
+    name (`_fact_values`)."""
+    if not parts:
+        return set()
     plain = _GLOSSED.sub(" ", fact)
     short = {key for code in _CODE_RUN.findall(plain)
              if len(key := re.sub(r"[ -]", "", code).casefold()) == 3 and key.isdigit()}
@@ -1382,7 +2636,7 @@ def _named_values(parts: Sequence[str], fact: str, *, numbers: bool = False,
     found: set[str] = set()
     for part in parts:
         if not numbers:
-            found.update(_own_values(plain, _fact_values(plain, part)))
+            found.update(_own_values(plain, _fact_values(plain, part, shorter=shorter)))
         found.update(part[start:end] for start, end in code_spans(plain, part,
                                                                   contrast=contrast))
         found.update(code for code in _CODE_RUN.findall(part)
@@ -1440,12 +2694,22 @@ def _untitled(run: str) -> str | None:
     return rest if rest and _TITLE.fullmatch(head) else run
 
 
-def _fact_values(fact: str, part: str) -> list[str]:
+def _fact_values(fact: str, part: str, *, shorter: bool = False) -> list[str]:
     """The names and values of a fact's statement (`forgotten_values`) that ``part`` shows,
     each without the title it is told with (`_untitled`): "Lee" of "The user's dentist is Dr.
-    Lee.", never "Dr"."""
-    return [run for found in forgotten_values(fact, [fact])
-            if (run := _untitled(found)) and token_contained(run, part)]
+    Lee.", never "Dr". With ``shorter``, a place's or an organisation's name of two words or
+    more is shown by its name alone too (`named_part`: "Saint Elwin" of "Saint Elwin
+    Hospital"), as the judge is asked about it (`_ended_values`' ``loose``); without, "Saint
+    Elwin Church" names another place."""
+    found: list[str] = []
+    for value in forgotten_values(fact, [fact]):
+        run = _untitled(value)
+        if run and token_contained(run, part):
+            found.append(run)
+        elif shorter and run and len((named := named_part(run)).split()) >= 2 and (
+                named != run and token_contained(named, part)):
+            found.append(named)
+    return found
 
 
 _DWELLS: Final = (
@@ -1502,37 +2766,70 @@ def _names_forgotten(text: str, fact: str) -> bool:
     number or an e-mail address counts. Such a text tells the fact whatever the judge says
     ("A person is named Odalys, not Odette." beside a forgotten "Odette is the user's
     partner."); a word it only shares ("tram", "live") is the judge's to read, and so is a
-    title ("not Dr. Moran" beside a forgotten "Dr. Lee")."""
-    ended = _ended_ranges(text)
-    return bool(_named_values([*_contrast_parts(text), *(
-        text[low:high] for low, high, users in ended if users)], fact, contrast=True)
-                or _named_values([text[low:high] for low, high, users in ended if not users],
-                                 fact, numbers=True, contrast=True))
+    title ("not Dr. Moran" beside a forgotten "Dr. Lee"). A part of one of the user's ties or
+    things the fact is about is the user's own (`_tied`: "The user's brother no longer works at
+    Thistledown Dairy." beside a forgotten "The user's brother works at Thistledown
+    Dairy."), and so is a place or a time the fact holds at in a clause saying what the fact
+    says of its subject (`_held_at`: "I live in Hangzhou now, not Xiamen."). An "and not"
+    contrast counts only about the fact's own subject (`_ruled_contrasts`)."""
+    return bool(_named_values(_ruled_contrasts(text, fact), fact, contrast=True)
+                or _ended_values(text, fact)) or _held_at(text, fact)
+
+
+def _ended_values(text: str, fact: str, *, loose: bool = False) -> set[str]:
+    """The names, values and numbers of a forgotten fact's statement or sentence that a text
+    names as ended (`_ended_ranges`, ``loose`` as there; `_named_values`): a value of the
+    fact's own in a part of the user's own, a number, code or e-mail address in another's. No
+    place, day or month the fact holds at counts ("Xuhui" of "I left Xuhui last year." beside
+    a forgotten "I play badminton at a club in Xuhui."); a year counts as any other number
+    does ("2029" of "My passport no longer expires in 2029." beside a forgotten "The user's
+    passport expires in 2029.")."""
+    ended = _ended_kinds(text, fact, loose=loose)
+    if not ended:
+        return set()
+    found: set[str] = set()
+    for users in (True, False):
+        for contrast in (True, False):
+            parts = [text[low:high] for low, high, own, kind in ended
+                     if own == users and (kind != "change") == contrast]
+            if parts:
+                found |= _named_values(parts, fact, numbers=not users, contrast=contrast,
+                                       shorter=loose)
+    return found
 
 
 _LATIN_LETTER: Final = re.compile(r"[A-Za-z]")
 
 
 def _contrast_spans(quote: QuoteSpanV1, text: str, sources: Sequence[str], *,
-                    fact: str | None = None) -> list[QuoteSpanV1]:
+                    fact: str | None = None, ended: bool = True) -> list[QuoteSpanV1]:
     """The contrasts of a quote (``text`` of ``quote``), marker and all, that show a name,
     value or number of a forgotten memory (``sources``): ", not 14 Oak Street" of "I live at
     27 Pine Lane now, not 14 Oak Street", and its Chinese contrast word and value said in
-    Chinese. With ``fact``, those and the parts that say a value ended (`_ended_ranges`) that
-    name a name, value or number of that fact's statement as `_names_forgotten` reads them.
-    None when the quote's bytes are not its text."""
+    Chinese, and, with ``ended``, the parts that say a value ended (`_ended_ranges`) that show
+    one but a word ("so 1745 is no longer valid" of "The door code changed to 2960, so 1745 is
+    no longer valid."). With ``fact``, the parts that name a name, value or number of that
+    fact's statement as `_names_forgotten` reads them (an "and not" contrast only about the
+    fact's own subject, `_ruled_contrasts`; no Chinese clause voiding another thing's number,
+    `_han_void_held`). None when the quote's bytes are not its text."""
     if len(text.encode("utf-8")) != quote.byte_end - quote.byte_start:
         return []
-    ranges = [(*match.span(), True) for match in (
-        *_EN_CONTRAST.finditer(text), *_HAN_CONTRAST.finditer(text))]
-    if fact is not None:
-        ranges += _ended_ranges(text)
+    subject = None if fact is None else _fact_view(fact).subject
+    ranges = [*((*match.span(), True, "") for match in _EN_CONTRAST.finditer(text)
+                if fact is None or match["andnot"] is None
+                or _same_subject(_subject(_clause_at(text, match.start())), subject)),
+              *((*match.span(), True, "") for match in _HAN_CONTRAST.finditer(text)),
+              *((low, high, True, "") for low, high, old in _han_void(text)
+                if old and (fact is None or _han_void_held(text, low, high, [fact])))]
+    contrasts = len(ranges)
+    if ended or fact is not None:
+        ranges += _ended_kinds(text, fact)
     found: list[QuoteSpanV1] = []
-    for low, high, users in ranges:
+    for index, (low, high, users, kind) in enumerate(ranges):
         part = text[low:high].rstrip(" ,;\uff0c\uff1b")
-        if part.strip() and (_values_of([part], sources) if fact is None
-                             else _named_values([part], fact, numbers=not users,
-                                                contrast=True)):
+        if part.strip() and (_values_of([part], sources, words=index < contrasts)
+                             if fact is None else _named_values(
+                                 [part], fact, numbers=not users, contrast=kind != "change")):
             first = quote.byte_start + len(text[:low].encode("utf-8"))
             found.append(quote.model_copy(update={
                 "byte_start": first, "byte_end": first + len(part.encode("utf-8"))}))
@@ -1581,10 +2878,20 @@ def _wordings_of(wordings: Mapping[str, ForgetRewordV1],
 def _shared_values(texts: Sequence[str], sources: Sequence[str]) -> int:
     """How many names, values and numbers of a forgotten memory (``sources``: its statement
     and quotes) the ``texts`` show where they name a value as replaced, ended or denied
-    (`_contrast_parts`, `_values_of`). A memory or sentence that tells the forgotten fact by
-    what it says is not, or no longer, the case shows one at least
-    (`StatementForget._residuals`); one that only shares the fact's subject shows none."""
-    return len(_values_of([part for text in texts for part in _contrast_parts(text)], sources))
+    (`_held_contrasts`, `_values_of`), or as ended, as the rule reads a value of one of them
+    (`_ended_values`). A memory or sentence that tells the forgotten fact by what it says is
+    not, or no longer, the case shows one at least (`StatementForget._residuals`): "The user
+    left Saint Elwin." beside a forgotten "I work as a nurse at Saint Elwin Hospital."; one
+    that only shares the fact's subject, place or time shows none. A clause whose subject is
+    the user, and a clause naming a value as no longer holding, are read as the user's own
+    here (`_ended_ranges`' ``loose``): the judge reads whether they tell the fact ("I left
+    Leeds for York." beside a forgotten "The user lives in Leeds.", `_held_values`)."""
+    ended = [text for text in texts if _ended_parts(text)]
+    return len(_values_of([part for text in texts for part in _held_contrasts(text, sources)],
+                          sources)
+               | {value for text in ended for source in sources
+                  for value in (*_ended_values(text, source, loose=True),
+                                *_held_values(text, source, loose=True))})
 
 
 def _values_of(parts: Sequence[str], sources: Sequence[str], *, words: bool = True,
@@ -1597,6 +2904,8 @@ def _values_of(parts: Sequence[str], sources: Sequence[str], *, words: bool = Tr
     one that is only the word a place's name ends with: "幼儿园" of "转到了蓝湾幼儿园" beside a
     forgotten "启明幼儿园", `kind_word`), and a number of two or more digits a source
     shows."""
+    if not parts:
+        return set()
     numbers = {number for source in sources for number in _NUMBER.findall(source)}
     own: set[str] = {word for source in sources for word in distinctive_words(source)} \
         if words else set()
@@ -1726,22 +3035,77 @@ def _whole_values(text: str) -> set[str]:
             if any(char.isdigit() or char == "@" for char in token)}
 
 
-def _naming_clauses(span: QuoteSpanV1, text: str, statements: Sequence[str],
-                    ) -> list[QuoteSpanV1]:
+_CHANGED_TO: Final = re.compile("(?:换|改)了?(?:成|为|到|新|一)")
+"""A Chinese change told by what it changed to: "换了新号", "换成了", "改为"."""
+_OLD_MARKS: Final = re.compile(
+    "从|以前|原来|之前|曾经|旧|不再|不是|而非|不用|停用|作废|取代|代替|替代")
+"""Words of a Chinese clause that name an old value: "从 5530" of "车位号从 5530 换成了 15530"."""
+_OLD_ASKED: Final = re.compile(r"以前|原来|之前|曾经|旧|\b(?:old|previous|former)\b",
+                               re.IGNORECASE)
+"""A request for an old value ("忘掉我家以前的座机", "forget my old number")."""
+
+
+_MAIL: Final = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
+"""An e-mail address written in Latin letters, read out of a text in any script, one a Chinese
+sentence gives right after its Han words too."""
+
+
+def _changed_from(part: str, values: Sequence[str], *, han: bool = False) -> bool:
+    """Whether a part of a Chinese clause telling what a value changed to shows a value of what
+    is forgotten (``values``: statements and quoted words): one of their numbers or codes,
+    whole or by one of its forms (`code_forms`: "1745" of "门禁密码1745", never "18256" for
+    "818256"), one of their e-mail addresses, or a name a statement written in Latin letters
+    gives ("思域" of "我的思域" beside "The user drives a 思域."). With ``han``, also a term of two
+    Han characters or more of a value's that a Chinese statement or quote of theirs states
+    (``forget_admission.value_terms``: "思域" of "我的思域" beside "我开一辆思域。")."""
+    folded = part.casefold()
+    return any(code_forms(value, part) for value in values) or any(
+        mail.casefold() in folded for value in values for mail in _MAIL.findall(value)) or any(
+        forgotten_values(value, [part]) for value in values if not _mostly_own(value)) or (
+        han and bool(_HAN_RUN.search(part)) and bool(
+            {term for value in values if _mostly_own(value) for term in value_terms(value)
+             if len(term) > 1} & shown_terms(part)))
+
+
+def _naming_clauses(span: QuoteSpanV1, text: str, statements: Sequence[str], *,
+                    forgotten: Sequence[str] = ()) -> list[QuoteSpanV1]:
     """The clauses of a sentence (``text`` of ``span``), cut at clause marks in any script,
     that name a value of one of ``statements`` as replaced or ended
     (``forget_admission.names_replaced``), each cut to its parts naming the value when the
     rest of it names none (``forget_admission.naming_parts``): "不再打羽毛球" of "搬家后我改去
     西湖附近的攀岩馆攀岩了，不再打羽毛球。", "instead of playing badminton" of "Since the move I go
     climbing at a gym near West Lake instead of playing badminton.". A complete forget
-    withholds them whatever its pick decided."""
+    withholds them whatever its pick decided. For a request for an old value, a Chinese
+    clause telling what the value changed to (`_CHANGED_TO`) names the new one after its verb:
+    only what it names ahead of the verb is withheld, when that names a value of what is
+    forgotten (``forgotten``: the targets' statements and quoted words; `_changed_from`:
+    "门禁密码1745" of "门禁密码1745改成2960了", "我的思域" of "我的思域换成了卡罗拉。"
+    beside "我开一辆思域。") or the clause names a value of one of ``statements`` or
+    ``forgotten`` as replaced (``names_replaced``), and one naming none there names nothing
+    ("借书证换了新号 18256" of "借书证换了新号 18256，旧的 818256 不用了。"). One that names a
+    forgotten value after its verb is read as any other clause."""
     found: list[QuoteSpanV1] = []
     left: set[str] = set()
     start = 0
+    old = any(old_value(statement) is not None or _OLD_ASKED.search(statement)
+              for statement in statements)
+    values = [*statements, *forgotten]
     for end in [*(match.start() for match in _CLAUSE_MARKS.finditer(text)), len(text)]:
         clause = text[start:end]
         lead = start + len(clause) - len(clause.lstrip())
         body = clause.strip()
+        change = _CHANGED_TO.search(body) if old and not _OLD_MARKS.search(body) else None
+        if change is not None and not _changed_from(body[change.end():], values):
+            # Only what it names ahead of its verb can be the old value; the rest is the new.
+            head = body[:change.start()].rstrip()
+            if head and (_changed_from(head, values, han=True) or not forgotten and any(
+                    len(re.sub(r"[ -]", "", code)) >= 4 for code in _CODE_RUN.findall(head))
+                         or any(names_replaced(body, value, unsure=False) for value in values)):
+                first = span.byte_start + len(text[:lead].encode("utf-8"))
+                found.append(span.model_copy(update={
+                    "byte_start": first, "byte_end": first + len(head.encode("utf-8"))}))
+            start = end + 1
+            continue
         if body and any(names_replaced(body, statement, unsure=False)
                         for statement in statements):
             for low, high in naming_parts(body, statements, strict=True):
@@ -2007,12 +3371,6 @@ class StatementForget:
         statement = asked_part(statement)
         # A request asking a name: a target tying a name to someone by a role gives it too.
         asks = asks_name(statement)
-        # A request for a detail of a thing (its colour, its breed, the place the user works
-        # or which place of a kind) forgets the value, never the thing.
-        detail = self._detail(scope, statement)
-        # A colour or a breed is a value of the thing itself: the names its memories give
-        # are not what the request forgets.
-        own_names = not attribute(detail)
         # A request for a nickname forgets another name, never the name (`_names`).
         nick = nickname_request(statement)
         # An in-chat forget of the same request already judged the scope: only what changed
@@ -2066,6 +3424,12 @@ class StatementForget:
         named_rows, given_names, uncertain, within = self._referent_namers(scope, [statement])
         for row in named_rows:
             targets.setdefault(row.memory_id, row)
+        # A request for a detail of a thing (its colour, its breed, the place the user works
+        # or which place of a kind) forgets the value, never the thing. One for an age whose
+        # picks or rule give a name that another memory still shows is read as any other
+        # forget: the name goes with the age, and so do the memories showing it (`_detail`).
+        detail = self._detail(scope, statement, words, targets, given_names,
+                              uncertain=uncertain, within=within)
         # A request for an old value takes the values a later one replaced, and one for a
         # person as a whole every memory of that one person (`_old_values`, `_whole_people`).
         old_rows, old_calls, holding = self._old_values(
@@ -2146,9 +3510,13 @@ class StatementForget:
                      and about.get(row.memory_id) in subjects
                      and names_replaced(row.statement, statement, unsure=False)}
         past_rows = self._naming(scope, [statement], targets, subjects) if replacing else []
+        # What the targets forget: a clause telling what a value changed to names it ahead of
+        # its verb (`_naming_clauses`).
+        forgotten = self._target_texts(targets)
         named = {_key(entry.span): parts for entry in (judged if replacing else [])
                  if not entry.target and entry.excluded is None
-                 and (parts := _naming_clauses(entry.span, entry.text, [statement]))}
+                 and (parts := _naming_clauses(entry.span, entry.text, [statement],
+                                               forgotten=forgotten))}
         if named:
             judged = [replace(entry, target=True) if _key(entry.span) in named else entry
                       for entry in judged]
@@ -2159,8 +3527,14 @@ class StatementForget:
             # A sentence the judge never read (one sharing only the value word) still tells
             # the asked value when it names it as replaced (``_naming_sentences``).
             spans = list({_key(span): span for span in (
-                *spans, *self._naming_sentences(scope, [statement]))}.values())[
-                    :MAX_RESTATING_SPANS]
+                *spans, *self._naming_sentences(scope, [statement], forgotten=forgotten))
+            }.values())[:MAX_RESTATING_SPANS]
+            # A request naming a value no pick read as stated, which a memory names as ended
+            # or not the case ("forget Halvorsen Shipping" beside "The user's dad is no longer
+            # with Halvorsen Shipping."), asks the forget judge about the memories showing it
+            # (`_asked_namers`): those it confirms go as a past memory naming it would.
+            past_rows = self._asked_namers(scope, statement, past_rows,
+                                           found=len(targets) + len(spans) + len(nominated))
         # What a word rule nominates is taken only once the judge confirms it; without an
         # answer, or with a contested one, the prepare refuses, to be asked again
         # (``provider_unavailable``). What the targets' links take by the rule is not asked.
@@ -2218,11 +3592,12 @@ class StatementForget:
         # to live at 14 Oak Street.") is a target too, reworded below without the value when it
         # can be and taken whole when not, as a bundle tombstoned by the user's words; such a
         # sentence no memory quotes is withheld (`_residuals`). A kept home stays (fail
-        # closed), unless it names the forgotten value as what is not the case.
+        # closed), unless it names the forgotten value as what is not the case. A detail
+        # request is read by its forms alone, but an age, which other words may tell.
         residual_ids: set[str] = set()
         residual_texts: list[str] = []
         residual_held: set[tuple[str, int, int]] = set()
-        if replacing and (targets or spans) and detail is None:
+        if replacing and (targets or spans) and _residual_detail(detail):
             residual_ids, spans, used, residual_texts, residual_held = self._plan_residuals(
                 scope, targets, spans, judged, sender, kept=kept_homes,
                 bundles={candidates[index].memory_id for index in bundled})
@@ -2249,6 +3624,13 @@ class StatementForget:
         # which may be a sentence the judge took and no target states (`_plan_residuals`).
         sources: list[str] = [statement, *(row.statement for row in self._rows(scope, context)),
                               *old_tails, *(text for text in residual_texts if residual_ids)]
+        # A colour or a breed is a value of the thing itself: the names its memories give
+        # are not what the request forgets. Nor are an age's, unless the request's later picks
+        # give a name that another memory still shows: it is then read as any other forget
+        # (`_age_read`), and a rewording keeping the names is not planned (`_detail_plans`).
+        own_names = not attribute(self._age_read(scope, detail, list(targets), targets,
+                                                 given_names, uncertain=uncertain,
+                                                 within=within))
         # Only a request to forget a name lets a tie stand for it (`_reword_plans`): "forget
         # my wife's name", "forget Marcus's name", never "forget that Sofia is my wife".
         tie_names = asks
@@ -2268,7 +3650,7 @@ class StatementForget:
             # A target showing the asked colour or breed of the thing is reworded without it,
             # its other facts and the thing's name kept (`_detail_plans`).
             attributes, used = self._detail_plans(scope, statement, detail, list(targets),
-                                                  sender)
+                                                  sender, own_names=own_names)
             calls += used
             plans, used = self._reword_plans(
                 scope, statement, [memory_id for memory_id in targets
@@ -2525,7 +3907,7 @@ class StatementForget:
                 # One showing the asked colour or breed is reworded without it, as a target
                 # is (`_detail_plans`).
                 attributes_more, used = self._detail_plans(scope, statement, detail, rest,
-                                                           sender)
+                                                           sender, own_names=own_names)
                 calls += used
                 more, used = self._reword_plans(
                     scope, statement, [memory_id for memory_id in rest
@@ -2703,6 +4085,9 @@ class StatementForget:
             memory_id=memory_id, effect="unreadable",
             statement=unwitnessed_heads[memory_id].statement
             if memory_id in unwitnessed_heads else None) for memory_id in unwitnessed]
+        named, told = self._asked_digests(
+            scope, statement, targets, set(bundles), spans, affected,
+            taken={*planned_ids, *(row.memory_id for row in affected), *wordings})
         self._remember_kept(
             scope, binding, expires_at, read_ids, judged,
             listed={*planned_ids, *(row.memory_id for row in affected)},
@@ -2715,7 +4100,7 @@ class StatementForget:
                 statement=wording.statement, tie=wording.tie,
                 support=[list(group) for group in wording.support],
                 keywords=list(wording.keywords)) for wording in wordings.values()],
-            asked=asked_names, name_asked=asks)
+            asked=asked_names, name_asked=asks, named=named, told=told)
         self._record_handled(scope, handled, statement="prepared", statement_seq=read_seq,
                              asked=(request.client_session_id, request.request_id, binding))
         return MemoryForgetStatementPreparedV1(
@@ -2861,12 +4246,23 @@ class StatementForget:
         ruled = {row.statement for row in mine}
         own = [*self._forgotten_facts(mine, judged),
                *((text, [text]) for text in self._quote_texts(withheld) if text)]
+        # A sentence taken only by the clauses naming the value as replaced (`_naming_clauses`,
+        # `_naming_sentences`) is read again for the rest: "，不是6624了" of
+        # "车位换了，现在是7015号，不是6624了。".
+        planned = {_key(span) for span in spans}
+        judged = [*judged, *self._sentences_of(scope, [
+            span for span in withheld if not any(
+                entry.span.evidence_id == span.evidence_id
+                and entry.span.byte_start <= span.byte_start
+                and span.byte_end <= entry.span.byte_end for entry in judged)])]
+        partial = {_key(entry.span) for entry in judged
+                   if entry.target and entry.role is not None and _key(entry.span) not in planned}
         found = self._residuals(
             scope, own, judged=judged, sender=sender, taken=set(targets), skip={*targets, *(
                 row.memory_id for row in self._rows(scope, sorted(kept))
                 if not contrasted_values(row.statement, [fact for fact, _ in own])
                 and not any(_names_forgotten(row.statement, fact) for fact in ruled))},
-            ruled=ruled)
+            ruled=ruled, partial=partial)
         if found is None:
             raise QuoteMemError("provider_unavailable",
                                 "The forget judge could not settle what still tells the fact")
@@ -2888,10 +4284,29 @@ class StatementForget:
                     :MAX_RESTATING_SPANS], calls,
                 list(dict.fromkeys(text for texts in told for text in texts if text)), sentences)
 
+    def _sentences_of(self, scope: ScopeV1, parts: Sequence[QuoteSpanV1]) -> list[_Judged]:
+        """The readable sentences of the scope that hold one of ``parts`` and more, each as a
+        sentence taken in part: the rest of it is read again (`_plan_residuals`)."""
+        writer = self._writer
+        with writer.write_scope():
+            rows = [row for evidence_id in sorted({part.evidence_id for part in parts})
+                    if (row := writer.get_row("evidence", evidence_id)) is not None
+                    and (row["scope_kind"], row["scope_id"]) == (scope.scope_kind, scope.scope_id)
+                    and row["state"] == "active"]
+        found: dict[tuple[str, int, int], _Judged] = {}
+        for row in rows:
+            for span, text in self._readable(row):
+                if any(part.evidence_id == span.evidence_id and span.byte_start <= part.byte_start
+                       and part.byte_end <= span.byte_end and _key(part) != _key(span)
+                       for part in parts):
+                    found.setdefault(_key(span), _Judged(span=span, text=text, role="part",
+                                                         target=True))
+        return list(found.values())
+
     def _residuals(
         self, scope: ScopeV1, forgotten: Sequence[tuple[str, Sequence[str]]], *,
         skip: Set[str], taken: Set[str], judged: Sequence[_Judged], sender: Send,
-        ruled: Collection[str] = (),
+        ruled: Collection[str] = (), partial: Set[tuple[str, int, int]] = frozenset(),
     ) -> tuple[list[_Candidate], list[QuoteSpanV1], int, set[tuple[str, int, int]]] | None:
         """What a complete plan leaves that still tells a fact it forgets, and the calls.
 
@@ -2912,7 +4327,9 @@ class StatementForget:
         (`_held_parts`: "Peak Fitness" stays of "I train at Peak Fitness these days, not
         Ironworks." for the memory naming the new gym). A memory whose statement names none but
         whose quote does is read by that quote, and only the quote's contrast goes when it tells
-        the fact (`_contrast_spans`): the memory stays, saying the new value.
+        the fact (`_contrast_spans`): the memory stays, saying the new value. A sentence of
+        ``partial`` (taken only in part) is read as one the plan left, against every fact but
+        its own parts, and loses only its contrasts when it tells one.
 
         Returns:
             The memories that tell a forgotten fact, the parts of the sentences that tell one
@@ -2945,7 +4362,8 @@ class StatementForget:
                         *(pair for row in rows if row.memory_id not in found
                           for pair in shown[row.memory_id]),
                         *((entry.span, entry.text) for entry in judged
-                          if not entry.target and entry.excluded is None)]:
+                          if (not entry.target or _key(entry.span) in partial)
+                          and entry.excluded is None)]:
                     cut.update((_key(span), span) for span in _contrast_spans(
                         quote, text, sources, fact=statement))
             memories = sorted(
@@ -2959,11 +4377,14 @@ class StatementForget:
             parts = [(row, quote, text) for row in rows
                      if row.memory_id not in found and not _shared_values([row.statement], sources)
                      for quote, text in shown[row.memory_id]
-                     if _key(quote) not in cut and _contrast_spans(quote, text, sources)
+                     if _key(quote) not in cut and _contrast_spans(quote, text, sources,
+                                                                   ended=False)
                      ][:MAX_FORGET_CANDIDATES]
             sentences = sorted(
                 ((score, index, entry) for index, entry in enumerate(judged)
-                 if not entry.target and entry.excluded is None and _key(entry.span) not in held
+                 if (not entry.target or _key(entry.span) in partial)
+                 and statement not in entry.text and entry.excluded is None
+                 and _key(entry.span) not in held
                  and not any(quote.evidence_id == entry.span.evidence_id
                              and quote.byte_start <= entry.span.byte_start
                              and entry.span.byte_end <= quote.byte_end for quote in quoted)
@@ -2987,21 +4408,39 @@ class StatementForget:
             quoted_answers = answers[len(memories):len(memories) + len(parts)]
             for (row, quote, text), answer in zip(parts, quoted_answers, strict=True):
                 if answer is not False:
-                    cut.update((_key(span), span) for span in _contrast_spans(quote, text, sources))
+                    cut.update((_key(span), span) for span in _contrast_spans(
+                        quote, text, sources, ended=False))
                 else:
                     cleared.setdefault(row.memory_id, set()).add(fact)
             for (_, _, entry), answer in zip(sentences, answers[len(memories) + len(parts):],
                                              strict=True):
-                if answer is not False:
+                if answer is not False and _key(entry.span) in partial:
+                    # Its clause naming the value as replaced goes already: only the rest's
+                    # contrasts naming it go besides ("不是6624了"), what memories quote stays.
+                    cut.update((_key(span), span) for span in _contrast_spans(
+                        entry.span, entry.text, sources))
+                elif answer is not False:
                     held[_key(entry.span)] = (entry, fact)
         left = [(row.memory_id, quote, text) for row in current
                 if row.memory_id not in taken and row.memory_id not in found
                 for quote, text in zip(row.quotes, self._quote_texts(row.quotes), strict=True)]
-        sentence_parts = [part for entry, fact in held.values() for part in _held_parts(
-            entry.span, entry.text, [quote for memory_id, quote, text in left if text and (
-                fact in cleared.get(memory_id, ()) or not (
-                    _values_of([text], forgotten[fact][1], words=False, kinds=False)
-                    or _shared_values([text], forgotten[fact][1])))])]
+        # A memory left quoting a sentence that tells the fact keeps its quote unless it shows
+        # a name or number of the fact, or a value the sentence names as not, or no longer, the
+        # case: a Han word it only shares with the fact names nothing ("借书证" of "借书证换了新号
+        # 18256" beside "旧的 818256 不用了").
+        named = {key: _values_of([*_contrast_parts(entry.text), *(
+            entry.text[low:high] for low, high, _ in _ended_ranges(entry.text))],
+            forgotten[fact][1], words=False) for key, (entry, fact) in held.items()}
+
+        def keeps(memory_id: str, text: str, key: tuple[str, int, int], fact: int) -> bool:
+            shown = _values_of([text], forgotten[fact][1], words=False, kinds=False)
+            return fact in cleared.get(memory_id, ()) or not (
+                {value for value in shown if not _han(value) or value in named[key]}
+                or _shared_values([text], forgotten[fact][1]))
+
+        sentence_parts = [part for key, (entry, fact) in held.items() for part in _held_parts(
+            entry.span, entry.text, [quote for memory_id, quote, text in left
+                                     if text and keeps(memory_id, text, key, fact)])]
         return list(found.values()), [*cut.values(), *sentence_parts], calls, {
             _key(part) for part in sentence_parts}
 
@@ -3358,10 +4797,23 @@ class StatementForget:
         return {memory_id: plan for memory_id, plan in plans.items()
                 if memory_id not in refused}, calls
 
-    def _detail(self, scope: ScopeV1, statement: str) -> DetailRequest | None:
+    def _detail(self, scope: ScopeV1, statement: str, words: str,
+                targets: Mapping[str, _Candidate], given: Set[tuple[str, str]], *,
+                uncertain: bool, within: Within | None) -> DetailRequest | None:
         """The detail ``statement`` asks to forget (`detail_request`), the thing a request
-        names by its name alone read from the scope's naming memories (`with_thing`)."""
+        names by its name alone read from the scope's naming memories (`with_thing`). An age
+        request asks the age alone: the user's ``words``, which the asked part may cut short
+        ("，还有他的名字"), must ask it alone too, or it asks no detail. Nor does one whose
+        picks (``targets``) or the memories the rule takes for it (`_detail_rows`) give a
+        name that another memory still shows (`_age_read`)."""
         detail = detail_request(statement)
+        if detail is not None and detail.aspect == "age":
+            if detail_request(words) != detail:
+                return None
+            read = {**{row.memory_id: row for row in self._detail_rows(scope, detail)},
+                    **targets}
+            return self._age_read(scope, detail, list(read), read, given,
+                                  uncertain=uncertain, within=within)
         if detail is None or detail.thing is not None or detail.name is None:
             return detail
         return with_thing(detail, [row.statement for row in self._memories(scope)])
@@ -3378,23 +4830,48 @@ class StatementForget:
                     and owned(row.statement, detail))
                 or (detail.aspect == "workplace" and workplace_values(row.statement))]
 
+    def _age_read(
+        self, scope: ScopeV1, detail: DetailRequest | None, namers: Sequence[str],
+        targets: Mapping[str, _Candidate], given: Set[tuple[str, str]], *, uncertain: bool,
+        within: Within | None,
+    ) -> DetailRequest | None:
+        """The detail a prepare reads ``detail`` as: a request for an age is read as any other
+        forget (no detail) when a name ``namers`` give still shows in a memory outside the
+        ``targets``, as a forget of that name would take it (`_name_holders`): "The user's son
+        Max loves dinosaurs." beside "The user's 6-year-old son is named Max."."""
+        if detail is None or detail.aspect != "age" or not namers:
+            return detail
+        names = self._forgotten_names(scope, given, self._names(scope, namers),
+                                      uncertain=uncertain, within=within)
+        cover = [span for row in targets.values() for span in row.quotes]
+        if names and self._name_holders(scope, names, cover=cover,
+                                        ties=self._tie_words(scope, namers),
+                                        skip=set(targets), within=within):
+            return None
+        return detail
+
     def _detail_plans(
         self, scope: ScopeV1, statement: str, detail: DetailRequest | None,
-        memory_ids: Sequence[str], sender: Send,
+        memory_ids: Sequence[str], sender: Send, *, own_names: bool = False,
     ) -> tuple[dict[str, tuple[ForgetRewordPlanV1, tuple[str, ...]]], int]:
         """How each of ``memory_ids`` showing the asked colour or breed of the thing reads
         without it (`detail_reworded`: "The user's cat is named bob." of "The user's orange cat
         is named bob."), with every form of the value its statement and quotes show ("orange",
         "橘"), and the judge's calls. One whose value is what it says of the thing ("The user's
-        cat is orange."), whose new wording another current memory states already, or whose
+        cat is orange."), whose new wording another current memory states already, whose new
+        wording without an age says more than a name or that the user has the one asked about
+        (`names_only`), whose quotes keep readable words besides an age, or besides an English
+        breed a quote names the thing by alone, that no rewording says (`rest_told`), or whose
         new wording the forget judge finds still tells the detail (``tells``; without an
-        answer, none) has no plan, and is taken as before (fail closed)."""
-        if not attribute(detail):
+        answer, none) has no plan, and is taken as before (fail closed). None has one when the
+        forget takes the names its memories give (``own_names``): a rewording keeps them."""
+        if not attribute(detail) or own_names:
             return {}, 0
         heads = self._heads(scope, list(memory_ids))
         current = {row.statement.casefold() for row in self._memories(scope)}
         rows = {row.memory_id: row for row in self._rows(scope, list(memory_ids))}
         plans: dict[str, tuple[ForgetRewordPlanV1, tuple[str, ...]]] = {}
+        rests: dict[str, list[tuple[str, list[tuple[int, int]]]]] = {}
         for memory_id in dict.fromkeys(memory_ids):
             snapshot, row = heads.get(memory_id), rows.get(memory_id)
             if (snapshot is None or row is None or snapshot.erased
@@ -3406,9 +4883,41 @@ class StatementForget:
                 continue
             forms = [*values, *(form for text in self._quote_texts(row.quotes)
                                 for form in quote_forms(text, values, detail))]
+            if detail is not None and detail.aspect == "age" and (
+                    not names_only(found, detail) or shows_age(found) or any(
+                        shows_age(_outside_ranges(text, quote_ranges(text, values, detail)))
+                        for text in self._quote_texts(row.quotes))):
+                # An age leaves only a memory that names the one asked about or says the user
+                # has them ("The user's son is named Leo."): any other word may tell the age
+                # again ("is a typical teenager", "just started kindergarten"), and so may a
+                # wording the forms do not read ("turned seven", "明年就五岁了"). The memory goes
+                # whole, as before (fail closed).
+                continue
             plans[memory_id] = (ForgetRewordPlanV1(
                 memory_id=memory_id, base_digest=snapshot.statement_digest, statement=found),
                 tuple(dict.fromkeys(forms)))
+            # A quote naming the thing only by an English breed ("Biscuit is my corgi") rests
+            # a rewording that only names the thing or says the user has it on the words it
+            # keeps (`ForgetOwner.admit_rewordings`); one showing the thing's own word supports
+            # a rewording as any quote does.
+            rests[memory_id] = [
+                (text, quote_ranges(text, values, detail))
+                for text in self._quote_texts(row.quotes)
+                if detail is not None and (detail.aspect == "age" or (
+                    detail.aspect == "breed" and text.isascii() and names_only(found, detail)
+                    and not re.search(rf"\b{re.escape(detail.thing or '')}s?\b", text,
+                                      re.IGNORECASE)))]
+        while detail is not None and (dropped := {
+                memory_id for memory_id in plans if any(
+                    not rest_told(text, ranges, [plan.statement for plan, _ in plans.values()],
+                                  detail) for text, ranges in rests[memory_id])}):
+            # What a quote keeps readable besides an age, or besides an English breed it names
+            # the thing by alone, says only what the rewordings say ("My son Leo", "Biscuit is
+            # my"); one keeping more ("is a typical teenager", "labs are the best") is
+            # forgotten whole (fail closed), and so is then one resting on the words its
+            # rewording said.
+            plans = {memory_id: plan for memory_id, plan in plans.items()
+                     if memory_id not in dropped}
         if not plans:
             return plans, 0
         told = tells(statement, [plan.statement for plan, _ in plans.values()], sender,
@@ -3424,8 +4933,11 @@ class StatementForget:
         """The occurrences of the forms of an asked colour or breed in the scope's readable
         sentences, telling it of the thing (`quote_forms`: "橘" of the assistant's "你的橘猫叫
         bob", never of "橘子"), each form's bytes alone: what a reworded memory leaves out goes
-        wherever it is told, as its forget whole would have withheld it there too."""
-        if not attribute(detail) or not forms:
+        wherever it is told, as its forget whole would have withheld it there too. None of an
+        age, which a sentence may give of anyone ("a 3-year-old cat" beside "a 3-year-old
+        daughter"): the memory reworded without it withholds it from its own quotes."""
+        if not attribute(detail) or not forms or (detail is not None
+                                                   and detail.aspect == "age"):
             return []
         writer = self._writer
         with writer.write_scope():
@@ -4105,21 +5617,29 @@ class StatementForget:
         ...). Every current memory anchoring that entity is taken, and one anchoring no entity
         that shows one of its names outside a longer name the store knows for another person
         (`_shows_own`: never "Jordan" of "Michael Jordan", always that of "Yesterday Jordan
-        texted the user."). A memory that also anchors, or names, any other named entity, a
-        person of the user's or not, is another person's too and stays (the judge may still
-        take it, and the plan lists it); with no such entity, or several, nothing is taken
-        and the judge decides."""
-        wanted = [found for statement in statements if (found := whole_referent(statement))]
+        texted the user."); for a titled name asked, only one that shows the name after that
+        title alone (no "Dr. Lee" nor a bare "Lee" for "Prof. Lee": `titled_as_asked`). A
+        memory that also anchors, or names, any other named entity, a person of the user's or
+        not, is another person's too and stays (the judge may still take it, and the plan lists
+        it); with no such entity, or several, nothing is taken and the judge decides. A name
+        alone ("Barcelona", "Prof. Ingersoll", "沈若溪": `forget_requests.person_only`) takes
+        only an entity of type person: a place, a firm or a brand of that name is left to the
+        judge."""
+        wanted = [(found, person_only(statement)) for statement in statements
+                  if (found := whole_referent(statement))]
         if not wanted:
             return []
         rows = self._memories(scope)
         heads = self._heads(scope, [row.memory_id for row in rows])
         named_by: dict[str, set[str]] = {}
+        untitled_by: dict[str, set[str]] = {}
         names_of: dict[str, set[str]] = {}
         for snapshot in heads.values():
             for entry in snapshot.naming:
                 if entry.entity_id != USER:
                     named_by.setdefault(entry.name.casefold(), set()).add(entry.entity_id)
+                    untitled_by.setdefault(without_title(entry.name).casefold(),
+                                           set()).add(entry.entity_id)
                     names_of.setdefault(entry.entity_id, set()).add(entry.name)
         people: dict[str, set[str]] = {}
         exes: set[str] = set()
@@ -4137,9 +5657,16 @@ class StatementForget:
                     (ex["name"] or ex["after"] or "").casefold(), set())
         ambiguous = self._ambiguous(scope)
         taken: dict[str, _Candidate] = {}
-        for kind, who in wanted:
+        for (kind, who), only_person in wanted:
             if kind == "name":
-                entities = set(named_by.get(who.casefold(), ()))
+                # "Prof. Ingersoll" is the "Ingersoll" the store names, and so the other way;
+                # never a "Dr. Ingersoll" (`titles_agree`), and a "Professor Ingersoll" before
+                # a bare "Ingersoll" (`bears_title`).
+                agreeing = {entity for entity in untitled_by.get(without_title(who).casefold(), ())
+                            if titles_agree(who, names_of.get(entity, ()))}
+                entities = set(named_by.get(who.casefold(), ())) or {
+                    entity for entity in agreeing
+                    if bears_title(who, names_of.get(entity, ()))} or agreeing
             else:
                 ties = {tie for request in name_request(
                     f"forget {who}'s name" if who.isascii() else f"忘掉{who}的名字")
@@ -4150,6 +5677,8 @@ class StatementForget:
             if len(entities) != 1 or entities & ambiguous:
                 continue
             (entity,) = entities
+            if only_person and (self._kind(entity) or "").strip().casefold() != "person":
+                continue  # "Barcelona" alone is the place's name as often: the judge decides.
             others = ({named for found in named_by.values() for named in found}
                       | set(people)) - {entity}
             names = names_of.get(entity, set())
@@ -4164,13 +5693,18 @@ class StatementForget:
                     continue
                 anchored = {snapshot.entity_id, *snapshot.about_entity_ids,
                             *(entry.entity_id for entry in snapshot.naming)} - {USER}
-                if anchored & others or any(_shows_name(snapshot.statement, name)
+                # Another's name inside this one's longer name is none ("Lee" of "Professor
+                # Lee" beside a neighbour Lee).
+                if anchored & others or any(_shows_own(snapshot.statement, name, names)
                                             for name in other_names if name not in names):
                     continue  # another person's too (阿杰和小李一起…), or another Jordan
                 tie = naming_tie(snapshot.statement)
                 if entity not in anchored and tie is not None and known and not (
                         tie[0] & known):
                     continue  # the name tied to another of the user's ("my coworker Max")
+                if entity not in anchored and kind == "name" and not titled_as_asked(
+                        snapshot.statement, who):
+                    continue  # a bare "Lee" or a "Dr. Lee" may be another than "Prof. Lee"
                 if entity in anchored or any(
                         _shows_own(snapshot.statement, name, other_names) for name in own):
                     taken.setdefault(row.memory_id, row)
@@ -4333,6 +5867,7 @@ class StatementForget:
         for snapshot in heads.values():
             for entry in snapshot.naming:
                 named.setdefault(entry.entity_id, set()).add(entry.name.casefold())
+        titled = _given_titles(heads.values(), names)
         # The user's other people: an entity a memory ties to the user, by a naming tie ("Max
         # is the user's coworker.") or by the user's tie word right before its name ("The
         # user's colleague 志强 is a programmer."). One of them is never the forgotten one.
@@ -4393,6 +5928,11 @@ class StatementForget:
                             if len(token_seq(name)) >= 2 or not own_token(name)))):
                     # The name shows only as a part of another person's longer name
                     # ("The user is a huge fan of Michael Jordan." beside the ex Jordan).
+                    holder = False
+                elif _titled_otherwise(name, [row.statement, *texts],
+                                       titled.get((entity, name), set())):
+                    # The name only after another title is another person's ("The user's
+                    # dentist is Dr. Lee." beside the advisor Prof. Lee).
                     holder = False
                 elif others:
                     # A same-kind entity drawn twice holds it, the one's tie known or not.
@@ -4547,6 +6087,44 @@ class StatementForget:
         return [row for row in rows if row.memory_id not in skip
                 and forget_shadowed(held[row.memory_id], None, True, shadow)]
 
+    def _asked_digests(
+        self, scope: ScopeV1, statement: str, targets: Mapping[str, _Candidate],
+        bundled: Set[str], spans: Sequence[QuoteSpanV1],
+        affected: Sequence[ForgetStatementAffectedV1], *, taken: Set[str],
+    ) -> tuple[frozenset[ContentBindingDigest], frozenset[ContentBindingDigest]]:
+        """The keyed digests (``ASKED_VALUE_PURPOSE``) of the values the user's words name of
+        what a plan takes (`forget_left.request_values`): of its targets' statements, its
+        sentences and the memories it removes, and, for a request asking where the user
+        lived, where or which, or for a former thing by its kind, of what they give as their
+        own value (a statement whole, or its parts that give a value as replaced or ended),
+        less what a memory the plan keeps (outside ``taken``) gives too; and those
+        (``FACT_NAME_PURPOSE``, ``FACT_VERB_PURPOSE``) of the names and the verb of a fact the
+        words state of the user by its verb and names alone (`forget_left.fact_names`,
+        `fact_verbs`, `bare_fact`). Its confirmation checks that no read shows one
+        (`_left_named`); the record holds no word of them."""
+        own = [row.statement for memory_id, row in targets.items() if memory_id not in bundled]
+        bundles = [row.statement for memory_id, row in targets.items() if memory_id in bundled]
+        sentences = [text for text in self._quote_texts(list(spans)) if text]
+        removed = [row.statement for row in affected if row.effect == "forgotten" and row.statement]
+        others = [row.statement for row in affected if row.effect != "forgotten" and row.statement]
+        owned = [*(part for text in (*own, *removed) for part in (_old_parts(text) or [text])),
+                 *(part for text in (*bundles, *sentences, *others) for part in _old_parts(text))]
+        # The scope's memories are listed only for a request whose values they decide.
+        current = self._memories(scope) if reads_kept(statement) else []
+        took = [*own, *bundles, *removed, *sentences]
+        values = request_values(
+            statement, took, statements=owned,
+            kept=[row.statement for row in current if row.memory_id not in taken],
+            addresses=[row.statement for row in current])
+        writer = self._writer
+        bare = bare_fact(statement)
+        return frozenset(writer.bind_content(ASKED_VALUE_PURPOSE, value_key(value))
+                         for value in values), frozenset({
+            *(writer.bind_content(FACT_NAME_PURPOSE, value_key(name))
+              for name in (fact_names(statement, took) if bare else ())),
+            *(writer.bind_content(FACT_VERB_PURPOSE, verb)
+              for verb in (fact_verbs(statement) if bare else ()))})
+
     def _asked_shadow(self, statement: str, statements: Sequence[str],
                       ) -> frozenset[ContentBindingDigest]:
         """The keyed digests (``SHADOW_PURPOSE``) of the shadow names of the values the request
@@ -4683,6 +6261,9 @@ class StatementForget:
             for entity in {snapshot.entity_id, *snapshot.about_entity_ids,
                            *(entry.entity_id for entry in snapshot.naming)}:
                 quoted_by.setdefault(entity, []).extend(row.quotes)
+        # The titles each entity's own memories give its name: the name after another title
+        # is another person's ("Dr. Lee" beside "Prof. Lee", `_given_titles`).
+        titled = _given_titles(heads.values(), [(entity, name) for entity, name, _ in wanted])
         writer = self._writer
         with writer.write_scope():
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
@@ -4723,6 +6304,10 @@ class StatementForget:
                         if _han(name) and not _whole(name, text, match.start(), match.end(),
                                                      vocabulary):
                             continue  # A piece of a longer Han word ("芝麻汤圆"), no name.
+                        titles = titled.get((entity, name), set())
+                        if titles and (title := title_before(text, match.start())) and (
+                                title not in titles):
+                            continue  # After another title: "Dr. Lee" beside "Prof. Lee".
                         start = sentence.byte_start + len(text[:match.start()].encode("utf-8"))
                         stop = start + len(match.group().encode("utf-8"))
                         if not placed and not any(
@@ -5362,6 +6947,8 @@ class StatementForget:
         residue: Set[str] = frozenset(), modifier: bool = False, name_or_all: bool = False,
         rewordings: Sequence[ForgetRewordPlanV1] = (),
         asked: Set[ContentBindingDigest] = frozenset(), name_asked: bool = False,
+        named: Set[ContentBindingDigest] = frozenset(),
+        told: Set[ContentBindingDigest] = frozenset(),
     ) -> None:
         """Keep what a complete prepare judged and did not take until its plan is confirmed
         (``forget_kept:{s}``'s ``plans``): its confirmation records it (`_record_kept`), takes
@@ -5370,9 +6957,10 @@ class StatementForget:
         ``residue`` (with the memories still showing them when its words ask a name or
         everything about someone, ``name_or_all``), forgets a modifier alone when the prepare
         did (``modifier``, `_modifier`), lets only a target in ``past`` be past
-        (`_check_unchanged`) and rewords the ``rewordings``' memories (keeping the user's
-        ``asked`` values out of the shadow). Every plan is kept, empty or not, so its
-        confirmation knows a record is gone (``confirm_report``).
+        (`_check_unchanged`), rewords the ``rewordings``' memories (keeping the user's
+        ``asked`` values out of the shadow) and checks that no read shows a value its words
+        name (``named``) or the fact they state (``told``, `_left_named`). Every plan is kept,
+        empty or not, so its confirmation knows a record is gone (``confirm_report``).
 
         Raises:
             QuoteMemError: ``budget_exceeded`` when the plan names more than
@@ -5393,7 +6981,8 @@ class StatementForget:
             allowed=sorted(allowed)[:MAX_FORGET_KEPT_HITS], nickname=nickname,
             residue=sorted(residue)[:MAX_FORGET_KEPT_HITS], modifier=modifier,
             name_or_all=name_or_all, rewordings=list(rewordings)[:MAX_REWORDINGS],
-            asked=sorted(asked)[:MAX_KEYWORDS], name_asked=name_asked)
+            asked=sorted(asked)[:MAX_KEYWORDS], name_asked=name_asked,
+            named=sorted(named)[:MAX_KEYWORDS], told=sorted(told)[:MAX_KEYWORDS])
         self._write_kept(scope, lambda value: value.model_copy(update={"plans": [
             *(other for other in value.plans if other.plan != plan), entry,
         ][-MAX_FORGET_KEPT_PLANS:]}))
@@ -5414,7 +7003,9 @@ class StatementForget:
                            any(row.modifier for row in rows), any(row.name_or_all for row in rows),
                            tuple(plan for row in rows for plan in row.rewordings),
                            frozenset(digest for row in rows for digest in row.asked),
-                           any(row.name_asked for row in rows))
+                           any(row.name_asked for row in rows),
+                           frozenset(digest for row in rows for digest in row.named),
+                           frozenset(digest for row in rows for digest in row.told))
 
     def _witnesses(self, scope: ScopeV1, past: Collection[str] = (), *,
                    later: Collection[str] = ()) -> dict[str, frozenset[str]]:
@@ -6335,9 +7926,12 @@ class StatementForget:
                                   else entry for entry in judged_now]
                 restating_spans += found_spans
                 read |= read_now
+                forgotten = self._target_texts(
+                    {**targets, **{row.memory_id: row for row in more}}) if replacing else []
                 for entry in judged_now:
                     parts = ([] if not replacing or entry.target or entry.excluded is not None
-                             else _naming_clauses(entry.span, entry.text, asked_now))
+                             else _naming_clauses(entry.span, entry.text, asked_now,
+                                                  forgotten=forgotten))
                     if parts:
                         # The clauses of a sentence naming the asked value as replaced still
                         # tell it (as the prepare reads them, ``_naming_clauses``).
@@ -6358,7 +7952,8 @@ class StatementForget:
         named_rows = (self._naming(scope, active, targets,
                                    self._naming_subjects(scope, targets))
                       if replacing and active else [])
-        naming = self._naming_sentences(scope, active) if replacing and active else []
+        naming = self._naming_sentences(scope, active, forgotten=self._target_texts(
+            targets)) if replacing and active else []
         allowed = set[str]()
         if replacing and active:
             trial = {**targets, **{row.memory_id: row for *_, row in nominated.values()},
@@ -6514,10 +8109,13 @@ class StatementForget:
             targets = {memory_id: row for memory_id, row in targets.items()
                        if not any(_states_new(row.statement, words) for words in sentences)}
         if (replacing and active and (targets or carry) and phrases and lead is not None
-                and not any(detail_request(statement) is not None for statement in active)):
+                and not any(asked is not None and asked.aspect != "age" for asked in map(
+                    detail_request, active))):
             # What still tells a fact a requested target forgets goes too, whole and tombstoned
             # by the request's words, as the prepare takes it when it cannot reword it
-            # (`_residuals`); a memory the rules above kept stays as they decided.
+            # (`_residuals`); a memory the rules above kept stays as they decided. An age may
+            # be told in words no rule reads ("her third birthday party"), so an age request
+            # reads them too.
             asked_rows = [row for memory_id, row in targets.items()
                           if memory_id in requested and memory_id not in seeds]
             found_left = self._residuals(
@@ -7027,12 +8625,14 @@ class StatementForget:
         """The key a forget by memory id keeps its judgments under: its intent's."""
         return self._writer.bind_content("forget-memory-plan", intent_key)
 
-    def _naming_sentences(self, scope: ScopeV1, words: Sequence[str]) -> list[QuoteSpanV1]:
+    def _naming_sentences(self, scope: ScopeV1, words: Sequence[str], *,
+                          forgotten: Sequence[str] = ()) -> list[QuoteSpanV1]:
         """The clauses of every readable sentence of the scope, the user's and the assistant's,
-        that name a value of ``words`` as one replaced, ended or left (``_naming_clauses``): a
-        complete forget withholds them whether or not its judge read the sentence ("Since the
-        move I go climbing at a gym near West Lake instead of playing badminton." shares only
-        the value word with the user's "I play badminton every Saturday morning")."""
+        that name a value of ``words`` as one replaced, ended or left (``_naming_clauses``, with
+        what the targets forget: ``forgotten``): a complete forget withholds them whether or
+        not its judge read the sentence ("Since the move I go climbing at a gym near West Lake
+        instead of playing badminton." shares only the value word with the user's "I play
+        badminton every Saturday morning")."""
         writer = self._writer
         with writer.write_scope():
             txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
@@ -7054,9 +8654,16 @@ class StatementForget:
                     (max(low, first), min(high, last)) for low, high in held
                     if first < high and low < last])
                 span = QuoteSpanV1(evidence_id=row["object_id"], byte_start=first, byte_end=last)
-                found += [part for part in _naming_clauses(span, sentence, words)
+                found += [part for part in _naming_clauses(span, sentence, words,
+                                                           forgotten=forgotten)
                           if not _covered(part.byte_start, part.byte_end, held)]
         return found
+
+    def _target_texts(self, targets: Mapping[str, _Candidate]) -> list[str]:
+        """What the ``targets`` forget: their statements and the words their quotes hold."""
+        return [*(row.statement for row in targets.values()), *(
+            text for text in self._quote_texts([span for row in targets.values()
+                                                for span in row.quotes]) if text)]
 
     def _echoed(self, scope: ScopeV1, statements: Sequence[str],
                 targets: Mapping[str, _Candidate], bundles: Set[str]) -> list[str]:
@@ -7442,6 +9049,25 @@ class StatementForget:
                    for statement in asked):
                 found.append(row)
         return found
+
+    def _asked_namers(self, scope: ScopeV1, statement: str, naming: Sequence[_Candidate], *,
+                      found: int) -> list[_Candidate]:
+        """The past memories ``naming`` the asked value; when there are none and the plan
+        ``found`` nothing else (no target, sentence or nomination), the readable memories,
+        current or past, that show a name, code or e-mail address a request's asked part
+        names (`_request_names`), when one of them names it as not, or no longer, the case
+        (`_named_ended`: "The user's dad is no longer with Halvorsen Shipping." for "forget
+        Halvorsen Shipping"), at most ``MAX_FORGET_CANDIDATES``: the forget judge's
+        nominations (``_confirmed``). None is taken by rule."""
+        if naming or found:
+            return list(naming)
+        rows = self._memories(scope, past=True)
+        values = _request_names(statement, [row.statement for row in rows])
+        shown = [row for row in rows
+                 if any(_value_shown(value, row.statement) for value in values)]
+        if not any(_named_ended(row.statement, values) for row in shown):
+            return []
+        return shown[:MAX_FORGET_CANDIDATES]
 
     def _naming(self, scope: ScopeV1, words: Sequence[str], targets: Mapping[str, _Candidate],
                 subjects: Set[str] = frozenset({USER}),
@@ -8320,10 +9946,38 @@ class StatementForget:
         read = {span.evidence_id for span in (*request.spans, *(
             quote for memory_id, head in reworded_heads.items() if memory_id in plans
             for quote in head.quote_spans))}
+        # The values it forgot, which no read may show (`_left_named`): those the user's words
+        # name and the codes of what it took or a rewording left out. A name it took goes by
+        # the name rules, which read whose name a text gives (`_name_token_spans`).
+        bundled = set(request.bundled)
+        own = [row.statement for row in planned_rows if row.memory_id not in bundled]
+        bundles = [row.statement for row in planned_rows if row.memory_id in bundled]
+        sentences = [text for text in self._quote_texts(list(request.spans)) if text]
+        others = [row.statement for row in gone
+                  if row.memory_id not in planned and row.statement not in older]
+        digests = record.named if record is not None and record.held \
+            else frozenset[ContentBindingDigest]()
+        writer = self._writer
+        values = [*(value for text in (*own, *bundles, *sentences, *others, *older)
+                    for value in value_candidates(text)
+                    if digests and writer.bind_content(
+                        ASKED_VALUE_PURPOSE, value_key(value)) in digests),
+                  *taken_codes([
+                      *((text, _old_parts(text), "statement") for text in (*own, *older)),
+                      *((text, _old_parts(text), "bundle") for text in (*bundles, *others)),
+                      *((text, _old_parts(text), "sentence") for text in sentences),
+                      # What a rewording left out as replaced is an old value too.
+                      *((value, (), "statement") for old, new in reworded
+                        for value in replaced_values(old, [old]) if not shows(new, value))])]
         return StatementConfirmed(tuple(self._checked(
             scope, outcomes, request.spans, facts, gone=gone, listed=listed,
             taken=[*told, *older], reworded=reworded, read=read,
-            older=before - current_before)), len(removed), withheld, tuple(affected))
+            older=before - current_before, values=list(dict.fromkeys(values)),
+            digests=digests, fact=record.told if record is not None and record.held
+            else frozenset[ContentBindingDigest](),
+            hidden={row.memory_id for row in affected if row.effect == "unreadable"},
+            near=[*own, *bundles, *sentences, *others, *older])),
+            len(removed), withheld, tuple(affected))
 
     def _checked(
         self, scope: ScopeV1, outcomes: Sequence[ForgetStatementOutcomeV1],
@@ -8331,16 +9985,200 @@ class StatementForget:
         gone: Sequence[_Candidate] = (), listed: Sequence[_Candidate] = (),
         taken: Sequence[str] = (), reworded: Sequence[tuple[str, str]] = (),
         read: Set[str] = frozenset(), older: Set[str] = frozenset(),
+        values: Sequence[str] = (), digests: Set[ContentBindingDigest] = frozenset(),
+        fact: Set[ContentBindingDigest] = frozenset(), hidden: Set[str] = frozenset(),
+        near: Sequence[str] = (),
     ) -> list[ForgetStatementOutcomeV1]:
         """A confirmation's ``outcomes``, with one more, ``left_readable``, when it left
         readable what the plan said it forgets (`_left_told`, `_left_shown` with the memories
-        ``older`` than it, `_left_reworded` over the Evidence ``read``): the response is then
-        ``incomplete``, never ``verified``."""
+        ``older`` than it, `_left_reworded` over the Evidence ``read``) or a value it forgot
+        (`_left_named` of its ``values``, ``digests`` and ``fact``, the memories it ``hidden``
+        and the texts ``near`` it): the response is then ``incomplete``, never
+        ``verified``."""
         if not self._left_told(scope, spans, facts) and not self._left_shown(
                 scope, spans, facts, gone, listed, taken, older) and not self._left_reworded(
-                scope, reworded, read):
+                scope, reworded, read) and not self._left_named(
+                scope, values, digests, fact=fact, hidden=hidden, near=near):
             return list(outcomes)
         return [*outcomes, ForgetStatementOutcomeV1(memory_id=None, outcome="left_readable")]
+
+    def _left_named(self, scope: ScopeV1, values: Sequence[str],
+                    digests: Set[ContentBindingDigest], *,
+                    fact: Set[ContentBindingDigest] = frozenset(), hidden: Set[str] = frozenset(),
+                    near: Sequence[str] = ()) -> bool:
+        """Whether a read still shows a value a confirmation forgot (`forget_left`): one of
+        ``values`` as `value_shown` reads it, a name told without the word it ends with as
+        `part_shown` reads it ("Wrenfield" of the asked "Wrenfield Cafe", never the town in
+        "lives in Wrenfield"), or another value whose keyed digest is one of ``digests`` (the
+        values the user's words name, `_asked_digests`, found again among the values of the
+        texts ``near`` the plan: what it took and the scope's memories). Of a request that
+        states a fact of the user, a name whose keyed digest is one of ``fact``
+        (``FACT_NAME_PURPOSE``) counts in a memory the confirmation hid (``hidden``: History
+        still shows it), and in a text that states the fact again with the request's verb
+        (``FACT_VERB_PURPOSE``, `forget_left.restates_fact`: "The user works at Northwind as an
+        analyst." after "forget that I worked at Northwind"). It reads every version of a
+        memory that History shows (`_history_statements`: the memories the list hides behind
+        a forget's names too) and every sentence of the scope's messages that Search delivers
+        (`_search_pieces`: an assistant's too; never the words of a forget request, which
+        Search withholds). A text that shows none of the characters of the values or of the
+        stated fact's names (found again among what the plan took) is not read further
+        (`_probe`)."""
+        if not values and not digests and not fact:
+            return False
+        writer = self._writer
+
+        def key(value: str) -> ContentBindingDigest:
+            return writer.bind_content(ASKED_VALUE_PURPOSE, value_key(value))
+
+        names: dict[str, bool] = {}
+
+        def fact_name(value: str) -> bool:
+            if fact and value not in names:
+                names[value] = writer.bind_content(FACT_NAME_PURPOSE, value_key(value)) in fact
+            return names.get(value, False)
+
+        values = list(values)
+        unknown = set(digests) - {key(value) for value in values}
+
+        def resolve(texts: Iterable[str], *, pieces: bool) -> None:
+            for text in texts:
+                for value in (*value_candidates(text), *(_han_pieces(text) if pieces else ())):
+                    if key(value) in unknown:
+                        values.append(value)
+                        unknown.discard(key(value))
+
+        # A value the user's words name that no text the plan took gives as one of its values
+        # (a Han name inside a longer run, a place a part gives, a Latin word of an address)
+        # is found among the pieces of what the plan took, or among the values of the
+        # scope's memories.
+        if unknown:
+            resolve(near, pieces=True)
+        if unknown:
+            resolve((row.statement for row in self._memories(scope)), pieces=False)
+        # A name told without the word it ends with is read as that name only, never as a
+        # value of its own, also where a forgotten text gave it alone.
+        parts = {part for value in values if (part := named_part(value)) != value
+                 and key(part) in digests}
+        unknown -= {key(part) for part in parts}
+        plain = [value for value in values if value not in parts]
+        probes = {_probe(value) for value in (*values, *parts)}
+        # The names of a stated fact are found again among the values of what the plan took,
+        # so a text is read for the fact only where it holds one's characters; none found,
+        # every text opening with the user is read.
+        verbs: dict[str, bool] = {}
+        named_facts = {value for text in near for value in value_candidates(text)
+                       if fact_name(value)} if fact else set[str]()
+        probes |= {_probe(name) for name in named_facts}
+
+        def restated(text: str) -> bool:
+            verb = user_verb(text) if fact else None
+            if verb is None:
+                return False
+            if verb not in verbs:
+                verbs[verb] = writer.bind_content(FACT_VERB_PURPOSE, verb) in fact
+            return verbs[verb] and restates_fact(
+                text, [verb], [value for value in value_candidates(text) if fact_name(value)])
+
+        def read(text: str) -> bool:
+            """Whether a text may show a value: it holds a probe's characters (a date's or an
+            amount's: a digit, `_FIGURED`), or opens with the user when no name of a stated
+            fact was found (`restated`), or a value is still unknown."""
+            folded = _folded(text)
+            squeezed = _SQUEEZE.sub("", folded)
+            return bool(unknown) or any(
+                probe in folded or probe in squeezed if probe
+                else _FIGURED.search(text) is not None for probe in probes) or (
+                bool(fact) and not named_facts and user_verb(text) is not None)
+
+        def shown(text: str) -> bool:
+            if not read(text):
+                return False
+            if any(value_shown(value, text) for value in plain) or any(
+                    part_shown(part, text) for part in parts) or restated(text):
+                return True
+            return bool(unknown) and any(key(value) in unknown for value in value_candidates(text))
+
+        for memory_id, statement in self._history_statements(
+                scope, lambda memory_id, text: memory_id in hidden or read(text)):
+            if shown(statement) or (memory_id in hidden and any(
+                    fact_name(value) for value in value_candidates(statement))):
+                return True
+        evidence = self._scope_evidence(scope, lambda text: bool(unknown) or (
+            bool(fact) and not named_facts) or read(text))
+        return any(shown(piece[start:end]) for part in evidence for piece in _search_pieces(part)
+                   for start, end in request_sentences(piece))
+
+    def _scope_evidence(self, scope: ScopeV1,
+                        wanted: Callable[[str], bool]) -> list[Mapping[str, object]]:
+        """The scope's active Evidence parts whose text ``wanted`` reads. Their ids are paged
+        without their content (`IndexedReader.finalize_scope_headers`) and each part is read
+        by its id (`Writer.get_row`), whose memo holds the images the confirmation's own reads
+        restored: a page of whole parts copies every part's embedding. When the memo keeps
+        fewer than two in three of them (`Writer.keeps_evidence_image`), the parts are paged
+        whole instead, which costs less than reading each by its id."""
+        writer = self._writer
+        with writer.write_scope():
+            reader = writer.indexed_reader()
+            ids: list[str] = []
+            after: str | None = None
+            while True:
+                headers = reader.finalize_scope_headers(scope, "evidence", after=after,
+                                                        limit=MAX_PAGE_SIZE)
+                ids += [cast(str, header["object_id"]) for header in headers]
+                if len(headers) < MAX_PAGE_SIZE:
+                    break
+                after = ids[-1]
+            if 3 * sum(not writer.keeps_evidence_image(object_id) for object_id in ids) > len(ids):
+                txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+                rows: Iterable[Mapping[str, object] | None] = txn.pages(EvidenceRows(
+                    scope_kind=scope.scope_kind, scope_id=scope.scope_id))
+            else:
+                rows = (writer.get_row("evidence", object_id) for object_id in ids)
+            return [row for row in rows if row is not None and row["state"] == "active"
+                    and (row["scope_kind"], row["scope_id"]) == (scope.scope_kind, scope.scope_id)
+                    and wanted(cast(str, row["text"]))]
+
+    def _history_statements(
+        self, scope: ScopeV1, wanted: Callable[[str, str], bool] | None = None,
+    ) -> list[tuple[str, str]]:
+        """Each memory id with the statement of every version of it that History shows: each
+        memory not erased, every version whose content is readable (``p_ver``), but those it
+        redacts (``publication/history``: at or before an ``erase`` version, or before a
+        forget's rewording). A memory the list or Search hide behind a forget's names is still
+        shown there by its id. With ``wanted`` (a memory's id and a version's statement), only
+        the versions it wants are read for readability, so a long history is read once."""
+        writer = self._writer
+        found: list[tuple[str, str]] = []
+        with writer.write_scope():
+            txn = TxnRows(writer, scope.scope_kind, scope.scope_id, 0, self._clock(), "")
+            read = readability(txn)
+            for listed in txn.pages(MemoryTableRows(scope_kind=scope.scope_kind,
+                                                    scope_id=scope.scope_id)):
+                if listed["lifecycle_state"] == "erased":
+                    continue
+                head = writer.get_row("revision", listed["current_revision_id"])
+                if head is None:
+                    continue
+                memory_id = cast(str, listed["object_id"])
+                chain = [head] if head["version"] <= 1 else list(
+                    txn.pages(RevisionRows(memory_id=memory_id)))
+                by_version = {row["version"]: row for row in chain}
+                erased = max((row["version"] for row in chain if row["op"] == "erase"),
+                             default=0)
+                reworded = max((row["version"] for row in chain if row["op"] == "requote"
+                                and (earlier := by_version.get(row["version"] - 1)) is not None
+                                and earlier["snapshot"]["statement_digest"]
+                                != row["snapshot"]["statement_digest"]), default=0)
+                for row in chain:
+                    if row["version"] <= erased or row["version"] < reworded:
+                        continue
+                    if wanted is not None and not wanted(
+                            memory_id, cast(str, row["snapshot"]["statement"])):
+                        continue
+                    snapshot = MemorySnapshotV2.model_validate(row["snapshot"])
+                    if read.p_ver(snapshot):
+                        found.append((memory_id, snapshot.statement))
+        return list(dict.fromkeys(found))
 
     def _left_reworded(self, scope: ScopeV1, reworded: Sequence[tuple[str, str]],
                        read: Set[str] = frozenset()) -> bool:

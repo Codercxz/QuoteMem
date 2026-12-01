@@ -200,8 +200,12 @@ on whether it is the desktop app or Cursor's CLI, and on the app's version:
     every other chat with no turn running (its last `stop` came). A turn
     whose reply had not come by its stop goes with the reply the transcript
     has by then, else with the user's words. The new chat's first memory
-    question waits up to 3 s for them to be stored, so a fact said in a tab
-    closed just before is found when the service stores it in that time;
+    question waits up to 3 s for them to be stored. For a chat's first
+    turn it waits only for 0.8 s after the service saved it when it has no
+    earlier batch of the user to complete first. So a fact said in a tab
+    closed just before is found from the service, or as one of the user's
+    recent messages, read from the plugin's own files, unless a forget, a
+    word of forgetting or a credential holds the recent messages back;
   - a chat whose turn still runs keeps its batch; the new chat's prompts in
     its first 10 minutes send it once it has been idle a minute;
   - else a chat goes once it has been idle for `QUOTEMEM_IDLE_FLUSH_MS`
@@ -274,6 +278,8 @@ Cline runs executable files named after the event:
 Cline runs no hook when a task ends or is left. So a new task's first
 prompt sends, at once, the unsent turns of every other task with no turn
 running, and its memory question waits up to 3 s for them to be stored.
+For a task's first turn it waits only for 0.8 s after the service saved
+it when it has no earlier batch of the user to complete first.
 A task whose turn still runs keeps its batch; the new task's prompts in
 its first 10 minutes send it once it has been idle a minute.
 

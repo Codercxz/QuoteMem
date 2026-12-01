@@ -87,14 +87,15 @@ test('a caller reading a hook\'s output through a pipe sees it end while the flu
   assert.equal(result.flusher, true, 'the hook started a flusher');
   assert.equal(result.running, true, 'the flusher ran before the hook ended');
   assert.equal(flusherAtEnd, true, `the pipe ended after ${endedMs} ms, while the flusher still runs`);
-  assert.ok(Number.isInteger(result.pid) && core.alive(result.pid), 'the started program still runs');
+  assert.ok(Number.isInteger(result.pid), 'the start gave a pid');
+  await waitFor(() => running('detached'), 10_000, 'the started program to run');
   assert.equal(server.of('/memory/add').length <= 1, true);
   // The flusher then stores the batch, with the token, and exits; the
   // program's output went to the log file, its words unchanged.
   await waitFor(() => server.of('/memory/add').length === 1, 15_000, 'the batch to be sent');
   assert.match(server.of('/memory/add')[0].headers.authorization, new RegExp(`${TOKEN}$`));
   await waitFor(() => !queue.flusherRunning(), 30_000, 'the flusher to exit');
-  assert.ok(core.alive(result.pid), 'the program runs on after the flusher');
+  assert.ok(running('detached'), 'the program runs on after the flusher');
   await waitFor(() => fs.existsSync(log) && /detached /.test(fs.readFileSync(log, 'utf8')), 10_000, 'the program\'s log line');
   assert.match(fs.readFileSync(log, 'utf8'), /detached a%PATH%&b/);
   stop();
@@ -166,6 +167,12 @@ const lines = [];
 const log = { warn(m) { lines.push(m); }, warnOnce(_k, m) { lines.push(m); }, debug() {} };
 // No double quote in the words: a Windows command line could not pass it (EINVAL).
 const program = (text) => ['-e', `console.log('${text} ' + process.cwd()); setTimeout(() => {}, 30000) // ${MARK}`];
+// Whether the program a test started (its first word) runs: found by its
+// command line, never by a pid (Windows soon gives a pid to another
+// process). The programs below also show they started by their log line.
+function running(text) {
+  return ownProcesses(`console.log('${text} `).length > 0;
+}
 const readSoon = (file, pattern) => waitFor(() => fs.existsSync(file) && pattern.test(fs.readFileSync(file, 'utf8')), 10_000, `${path.basename(file)} to match ${pattern}`);
 
 test('a detached start goes to its folder, even one named with "[", "]", "%" and "&"', async () => {
@@ -184,16 +191,27 @@ test('Windows: the launcher runs in ConstrainedLanguage mode; without PowerShell
   for (const wmi of [true, false]) {
     const constrainedLog = path.join(root, `constrained-${wmi}.log`);
     const child = core.spawnDetached(process.execPath, program('constrained'), { logFile: constrainedLog, constrained: true, wmi, label: 'quotemem test' });
-    assert.ok(Number.isInteger(child.pid) && core.alive(child.pid), `the pid of what started (wmi ${wmi})`);
+    assert.ok(Number.isInteger(child.pid), `the pid of what started (wmi ${wmi})`);
     assert.equal(child.via, wmi ? 'wmi' : 'shell');
     await readSoon(constrainedLog, /constrained /);
     stop();
   }
   // WMI gave a pid, but its process never started (an endpoint rule stopped
-  // it): the shell starts the program, once, and says so.
+  // it): the shell starts the program, once, and says so. PowerShell stops
+  // waiting for that process's `started` file once it is gone, not after
+  // its whole 3 s (timed against a start through the shell alone).
+  const shellLog = path.join(root, 'shell-only.log');
+  const shellAt = Date.now();
+  assert.equal(core.spawnDetached(process.execPath, program('shell-only'), { logFile: shellLog, wmi: false }).via, 'shell');
+  const shellMs = Date.now() - shellAt;
+  await readSoon(shellLog, /shell-only /);
+  stop();
   const decoyLog = path.join(root, 'decoy.log');
+  const decoyAt = Date.now();
   const decoy = core.spawnDetached(process.execPath, program('decoy'), { logFile: decoyLog, wmiDecoy: true });
+  const decoyMs = Date.now() - decoyAt;
   assert.equal(decoy.via, 'shell');
+  assert.ok(decoyMs - shellMs < 2500, `the start took ${decoyMs} ms, a start through the shell ${shellMs} ms`);
   await readSoon(decoyLog, /decoy /);
   await sleep(500);
   assert.equal(fs.readFileSync(decoyLog, 'utf8').trim().split('\n').length, 1, 'started once');
@@ -232,7 +250,7 @@ test('Windows: the launcher runs in ConstrainedLanguage mode; without PowerShell
   const later = core.spawnDetachedAsync(process.execPath, program('async'), { logFile: asyncLog });
   assert.ok(later instanceof Promise);
   const done = await later;
-  assert.ok(Number.isInteger(done.pid) && core.alive(done.pid));
+  assert.ok(Number.isInteger(done.pid));
   await readSoon(asyncLog, /async /);
   stop();
   // No PowerShell: started directly (it holds this process's handles), with one warning and a record.
@@ -241,7 +259,7 @@ test('Windows: the launcher runs in ConstrainedLanguage mode; without PowerShell
   lines.length = 0;
   const direct = core.spawnDetached(process.execPath, program('direct'), { logFile: directLog, log, mark, powershell: 'C:\\no\\such\\powershell.exe' });
   assert.equal(direct.direct, true);
-  assert.ok(Number.isInteger(direct.pid) && core.alive(direct.pid));
+  assert.ok(Number.isInteger(direct.pid));
   await readSoon(directLog, /direct /);
   assert.equal(lines.length, 1);
   assert.match(lines[0], /PowerShell could not start a background process \(ENOENT\); it was started directly/);
@@ -286,6 +304,49 @@ process.exit(0);
     assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 1, `${mode}: started once`);
     stop();
   }
+});
+
+test('Windows: a hook\'s PowerShell that is slow but within its own limits is not stopped; its start goes through WMI', { skip: !windows && 'Windows only' }, async () => {
+  // PowerShell waits 11 s before it asks WMI (a very busy machine); the hook
+  // has the time to wait for it.
+  const hook = path.join(root, 'hook-slow.mjs');
+  fs.writeFileSync(hook, `
+import { settleLaunches, spawnDetachedAsync } from ${JSON.stringify(CORE_URL)};
+const started = spawnDetachedAsync(process.execPath, ['-e', "console.log('slowps ' + process.pid); setTimeout(() => {}, 30000) // ${MARK}"], { logFile: process.argv[2], psSlowMs: 11000 });
+await settleLaunches(20000);
+const result = await started;
+process.stdout.write(JSON.stringify({ pid: result.pid, via: result.via ?? null, direct: Boolean(result.direct) }));
+process.exit(0);
+`);
+  const logFile = path.join(root, 'slow-ps.log');
+  const out = execFileSync(process.execPath, [hook, logFile], { encoding: 'utf8', windowsHide: true, timeout: 40_000 });
+  const result = JSON.parse(out);
+  assert.equal(result.direct, false, `not started directly: ${out}`);
+  assert.equal(result.via, 'wmi', out);
+  await readSoon(logFile, /slowps \d+/);
+  await sleep(1000);
+  assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 1, 'started once');
+  stop();
+});
+
+test('Windows: a start that must finish before its caller goes on (an exit handler, the service start) finishes when the caller is stopped meanwhile', { skip: !windows && 'Windows only' }, async () => {
+  // The caller waits for spawnDetached; its PowerShell is slow (2.5 s before
+  // it asks WMI). The caller is stopped 1 s in, as a host stops a hook that
+  // ran out of time: Node's job ends what the caller started itself.
+  const starter = path.join(root, 'sync-cut.mjs');
+  fs.writeFileSync(starter, `
+import { spawnDetached } from ${JSON.stringify(CORE_URL)};
+spawnDetached(process.execPath, ['-e', "console.log('outlives ' + process.pid); setTimeout(() => {}, 30000) // ${MARK}"], { logFile: process.argv[2], psSlowMs: 2500 });
+`);
+  const logFile = path.join(root, 'sync-cut.log');
+  const caller = spawn(process.execPath, [starter, logFile], { stdio: 'ignore', windowsHide: true });
+  await sleep(1000);
+  stopChild(caller);
+  await waitFor(() => ended(caller), 5000, 'the caller to stop');
+  await waitFor(() => fs.existsSync(logFile) && /outlives \d+/.test(fs.readFileSync(logFile, 'utf8')), 12_000, 'the program, started after its caller was stopped');
+  await sleep(1000);
+  assert.equal(fs.readFileSync(logFile, 'utf8').trim().split('\n').length, 1, 'started once');
+  stop();
 });
 
 // A stub of the service, started for uvx: prints a line, then answers /health.
